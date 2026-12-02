@@ -39,3 +39,7 @@ Open `http://<host>:8090` to run first-time onboarding. When listening on a non-
 | `DECK_RESET_AUTH` | `false` | Set `true` once to clear `auth.password_hash` in `secrets.yaml` for break-glass recovery |
 
 > **Safe CSS recovery:** Append `?nocss=1` to the URL if custom rules in `custom.css` ever obscure the UI.
+
+## Documentation
+
+- [Custom CSS & Theming Reference](docs/custom-css.md) — CSS variables, root state attributes (`data-mode`, `data-preset`), DOM selectors, and ready-to-use styling recipes.
