@@ -1,50 +1,81 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { flip } from "svelte/animate";
-  import { api, type BoardPayload, type GroupConfig, type ItemConfig } from "../lib/api";
+  import { api, type BoardPayload, type ContainerStatus, type GroupConfig, type ItemConfig } from "../lib/api";
   import { GridTransaction, clampSpan, groupColumns } from "../lib/grid";
+  import { sizeBoundsForItem } from "../lib/templates";
+  import WidgetCard from "./WidgetCard.svelte";
   import WidgetStudioModal from "./WidgetStudioModal.svelte";
 
   interface Props {
     board: BoardPayload;
+    containers?: Record<string, ContainerStatus>;
     lowPower?: boolean;
     onSaved: () => void;
     onBoardCreated?: (slug: string) => void;
+    onMetaUpdated?: (meta: {
+      revision: string;
+      title: string;
+      cols: number;
+      max_width: string;
+      row_height_px: number;
+      kiosk: boolean;
+      view_access: string[];
+    }) => void;
     onCancel: () => void;
   }
 
-  let { board, lowPower = false, onSaved, onBoardCreated, onCancel }: Props = $props();
+  let {
+    board,
+    containers = {},
+    lowPower = false,
+    onSaved,
+    onBoardCreated,
+    onMetaUpdated,
+    onCancel,
+  }: Props = $props();
 
-  // Ensure unique stable IDs for FLIP animations & Undo/Redo
-  function normalizeUIDs(src: GroupConfig[]): GroupConfig[] {
+  function normalizeInitial(srcItems: ItemConfig[], srcGroups: GroupConfig[]): { items: ItemConfig[]; groups: GroupConfig[] } {
     const seenG = new Set<string>();
     const seenI = new Set<string>();
-    return (src || []).map((g, gi) => {
+    const normItem = (it: ItemConfig, prefix: string, ii: number): ItemConfig => {
+      let iid = (it.id || it.name || `${prefix}-${ii}`).toLowerCase().replace(/[^a-z0-9-]+/g, "-") || `${prefix}-${ii}`;
+      while (seenI.has(iid)) iid += `-${ii}`;
+      seenI.add(iid);
+      return { ...it, id: iid };
+    };
+    const items = (srcItems || []).map((it, ii) => normItem(it, "item", ii));
+    const groups = (srcGroups || []).map((g, gi) => {
       let gid = (g.id || g.name || `group-${gi}`).toLowerCase().replace(/[^a-z0-9-]+/g, "-") || `group-${gi}`;
       while (seenG.has(gid)) gid += `-${gi}`;
       seenG.add(gid);
-      const items = (g.items || []).map((it, ii) => {
-        let iid = (it.id || it.name || `item-${gi}-${ii}`).toLowerCase().replace(/[^a-z0-9-]+/g, "-") || `item-${gi}-${ii}`;
-        while (seenI.has(iid)) iid += `-${ii}`;
-        seenI.add(iid);
-        return { ...it, id: iid };
-      });
-      return { ...g, id: gid, items };
+      const gItems = (g.items || []).map((it, ii) => normItem(it, `g${gi}`, ii));
+      return { ...g, id: gid, items: gItems };
     });
+    return { items, groups };
   }
 
-  const tx = new GridTransaction(untrack(() => normalizeUIDs(board.groups || [])));
-  let groups = $state(tx.groups);
+  const initData = untrack(() => normalizeInitial(board.items || [], board.groups || []));
+  const tx = new GridTransaction(initData.groups, initData.items);
+
+  let items = $state<ItemConfig[]>(tx.items);
+  let groups = $state<GroupConfig[]>(tx.groups);
+  let boardCols = $state<number>(untrack(() => board.cols || 12));
+  let boardMaxWidth = $state<string>(untrack(() => board.max_width || ""));
+  let boardRowHeightPx = $state<number>(untrack(() => board.row_height_px || 0));
+  let activeRevision = $state<string>(untrack(() => board.revision));
+
   let canUndo = $state(false);
   let canRedo = $state(false);
   let saving = $state(false);
   let errorMsg = $state("");
   let liveAnnouncement = $state("");
 
-  // Drag state (tiles vs groups)
+  // Drag & Resize state
   let draggingItemID = $state<string | null>(null);
   let draggingGroupID = $state<string | null>(null);
-  let dropTargetGroupID = $state<string | null>(null);
+  let dropTargetGroupIdx = $state<number | null>(null);
+  let resizingItemID = $state<string | null>(null);
   let lastSwapAt = 0;
 
   let grabbedKey = $state<{ g: number; i: number } | null>(null);
@@ -62,16 +93,31 @@
   let newBoardOpen = $state(false);
   let newBoardSlug = $state("");
   let newBoardTitle = $state("");
+  let newBoardCols = $state(12);
+  let newBoardMaxWidth = $state("1280px");
+  let newBoardRowHeight = $state(0);
   let newBoardKiosk = $state(false);
   let newBoardView = $state("public");
   let creatingBoard = $state(false);
   let newBoardErr = $state("");
+
+  // Board Settings modal state
+  let boardSettingsOpen = $state(false);
+  let editTitle = $state(untrack(() => board.title || ""));
+  let editCols = $state(untrack(() => board.cols || 12));
+  let editMaxWidth = $state(untrack(() => board.max_width || ""));
+  let editRowHeight = $state(untrack(() => board.row_height_px || 0));
+  let editKiosk = $state(untrack(() => Boolean(board.kiosk)));
+  let editView = $state(untrack(() => board.view_access || "public"));
+  let savingMeta = $state(false);
+  let metaErr = $state("");
 
   const prefersReduced =
     typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
   const flipDuration = $derived(lowPower || prefersReduced ? 0 : 210);
 
   function syncState(announce = "") {
+    items = [...tx.items];
     groups = [...tx.groups];
     canUndo = tx.canUndo;
     canRedo = tx.canRedo;
@@ -87,6 +133,8 @@
   }
 
   function findItemLoc(itemID: string): { g: number; i: number } | null {
+    const sIdx = tx.items.findIndex((it) => it.id === itemID);
+    if (sIdx !== -1) return { g: -1, i: sIdx };
     for (let g = 0; g < tx.groups.length; g++) {
       const idx = tx.groups[g].items.findIndex((it) => it.id === itemID);
       if (idx !== -1) return { g, i: idx };
@@ -99,6 +147,10 @@
   }
 
   function onTileDragStart(ev: DragEvent, item: ItemConfig) {
+    if (resizingItemID) {
+      ev.preventDefault();
+      return;
+    }
     ev.stopPropagation();
     draggingGroupID = null;
     draggingItemID = item.id;
@@ -120,18 +172,19 @@
     const to = findItemLoc(targetItem.id);
     if (!from || !to) return;
     lastSwapAt = now;
-    dropTargetGroupID = tx.groups[targetGroupIdx]?.id || null;
+    dropTargetGroupIdx = targetGroupIdx;
     tx.moveItem(from.g, from.i, to.g, to.i, false);
+    items = [...tx.items];
     groups = [...tx.groups];
   }
 
-  function onGroupSurfaceDragOver(ev: DragEvent, targetGroupIdx: number) {
+  function onContainerDragOver(ev: DragEvent, targetGroupIdx: number) {
     if (draggingItemID) {
       ev.preventDefault();
-      dropTargetGroupID = tx.groups[targetGroupIdx]?.id || null;
+      dropTargetGroupIdx = targetGroupIdx;
       return;
     }
-    if (draggingGroupID) {
+    if (draggingGroupID && targetGroupIdx >= 0) {
       const targetGID = tx.groups[targetGroupIdx]?.id;
       if (!targetGID || targetGID === draggingGroupID) return;
       ev.preventDefault();
@@ -146,12 +199,12 @@
     }
   }
 
-  function onGroupSurfaceDrop(ev: DragEvent, targetGroupIdx: number) {
+  function onContainerDrop(ev: DragEvent, targetGroupIdx: number) {
     ev.preventDefault();
     if (draggingItemID) {
       const from = findItemLoc(draggingItemID);
       if (from && from.g !== targetGroupIdx) {
-        const destLen = tx.groups[targetGroupIdx]?.items.length || 0;
+        const destLen = targetGroupIdx < 0 ? tx.items.length : tx.groups[targetGroupIdx]?.items.length || 0;
         tx.moveItem(from.g, from.i, targetGroupIdx, destLen, false);
       }
       finishDrag("Moved tile");
@@ -178,7 +231,7 @@
       tx.commitDrag();
       draggingItemID = null;
       draggingGroupID = null;
-      dropTargetGroupID = null;
+      dropTargetGroupIdx = null;
       syncState(msg);
     }
   }
@@ -188,8 +241,50 @@
     tx.cancelDrag();
     draggingItemID = null;
     draggingGroupID = null;
-    dropTargetGroupID = null;
+    dropTargetGroupIdx = null;
     syncState("Drag cancelled");
+  }
+
+  function startResizeDrag(ev: PointerEvent, gIdx: number, iIdx: number, item: ItemConfig, colsInContainer: number) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const handle = ev.currentTarget as HTMLElement;
+    const gridEl = handle.closest(".edit-grid") as HTMLElement | null;
+    if (!gridEl) return;
+
+    const rect = gridEl.getBoundingClientRect();
+    const gap = 14;
+    const colPx = Math.max(24, (rect.width - gap * Math.max(0, colsInContainer - 1)) / colsInContainer);
+    const rowPx = boardRowHeightPx > 0 ? boardRowHeightPx : 108;
+    const startX = ev.clientX;
+    const startY = ev.clientY;
+    const startW = clampSpan(item.w, 3, colsInContainer);
+    const startH = clampSpan(item.h, 1, 12);
+    const bounds = sizeBoundsForItem(item, colsInContainer);
+
+    resizingItemID = item.id;
+    tx.beginDrag();
+
+    const onMove = (me: PointerEvent) => {
+      const dw = Math.round((me.clientX - startX) / (colPx + gap));
+      const dh = Math.round((me.clientY - startY) / (rowPx + gap));
+      tx.setItemSize(gIdx, iIdx, startW + dw, startH + dh, bounds, false);
+      items = [...tx.items];
+      groups = [...tx.groups];
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      resizingItemID = null;
+      tx.commitDrag();
+      syncState(`Resized ${item.name}`);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   }
 
   function onWindowKey(ev: KeyboardEvent) {
@@ -198,7 +293,13 @@
     }
   }
 
+  function getListForGroup(g: number): ItemConfig[] {
+    return g < 0 ? items : groups[g]?.items || [];
+  }
+
   function onTileKeyDown(ev: KeyboardEvent, g: number, i: number) {
+    const list = getListForGroup(g);
+    const maxCols = g < 0 ? boardCols : groupColumns(groups[g], boardCols);
     if (ev.key === " " || ev.key === "Enter") {
       ev.preventDefault();
       if (grabbedKey && grabbedKey.g === g && grabbedKey.i === i) {
@@ -206,7 +307,7 @@
         liveAnnouncement = "Dropped tile";
       } else {
         grabbedKey = { g, i };
-        lastTouchedName = groups[g]?.items[i]?.name || "";
+        lastTouchedName = list[i]?.name || "";
         liveAnnouncement = `Grabbed ${lastTouchedName}. Use arrow keys to move, Shift+Arrows to resize, Enter to drop.`;
       }
       return;
@@ -217,21 +318,23 @@
       liveAnnouncement = "Cancelled keyboard move";
       return;
     }
-    if (ev.shiftKey) {
+    const curItem = list[i];
+    if (ev.shiftKey && curItem) {
+      const bounds = sizeBoundsForItem(curItem, maxCols);
       if (ev.key === "ArrowRight") {
         ev.preventDefault();
-        tx.resizeItem(g, i, 1, 0);
-        syncState(`Width increased to ${tx.groups[g].items[i].w}`);
+        tx.resizeItem(g, i, 1, 0, bounds);
+        syncState("Width increased");
       } else if (ev.key === "ArrowLeft") {
         ev.preventDefault();
-        tx.resizeItem(g, i, -1, 0);
-        syncState(`Width decreased to ${tx.groups[g].items[i].w}`);
+        tx.resizeItem(g, i, -1, 0, bounds);
+        syncState("Width decreased");
       }
       return;
     }
     if (ev.key === "ArrowRight" || ev.key === "ArrowDown") {
       ev.preventDefault();
-      const next = Math.min(groups[g].items.length - 1, i + 1);
+      const next = Math.min(list.length - 1, i + 1);
       tx.moveItem(g, i, g, next);
       grabbedKey = { g, i: next };
       syncState(`Moved to position ${next + 1}`);
@@ -286,6 +389,62 @@
     syncState("Removed group");
   }
 
+  function openBoardSettings() {
+    editTitle = board.title || "";
+    editCols = boardCols;
+    editMaxWidth = boardMaxWidth || "1280px";
+    editRowHeight = boardRowHeightPx;
+    editKiosk = Boolean(board.kiosk);
+    editView = board.view_access || "public";
+    metaErr = "";
+    boardSettingsOpen = true;
+  }
+
+  async function submitBoardSettings(ev: Event) {
+    ev.preventDefault();
+    savingMeta = true;
+    metaErr = "";
+    try {
+      const viewRule =
+        editView === "authenticated"
+          ? ["authenticated"]
+          : editView === "admin"
+            ? ["role:admin"]
+            : ["public"];
+      const res = await api<{ revision: string }>(`/api/boards/${encodeURIComponent(board.slug)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          revision: activeRevision,
+          title: editTitle.trim(),
+          cols: editCols,
+          max_width: editMaxWidth === "1280px" ? "" : editMaxWidth,
+          row_height_px: editRowHeight,
+          kiosk: editKiosk,
+          view_access: viewRule,
+        }),
+      });
+      activeRevision = res.revision;
+      boardCols = editCols;
+      boardMaxWidth = editMaxWidth === "1280px" ? "" : editMaxWidth;
+      boardRowHeightPx = editRowHeight;
+      boardSettingsOpen = false;
+      liveAnnouncement = "Board settings updated";
+      onMetaUpdated?.({
+        revision: res.revision,
+        title: editTitle.trim(),
+        cols: editCols,
+        max_width: boardMaxWidth,
+        row_height_px: editRowHeight,
+        kiosk: editKiosk,
+        view_access: viewRule,
+      });
+    } catch (e) {
+      metaErr = e instanceof Error ? e.message : "Failed to save board settings";
+    } finally {
+      savingMeta = false;
+    }
+  }
+
   async function submitNewBoard(ev: Event) {
     ev.preventDefault();
     creatingBoard = true;
@@ -300,9 +459,12 @@
       const res = await api<{ slug: string; revision: string }>("/api/boards", {
         method: "POST",
         body: JSON.stringify({
-          revision: board.revision,
+          revision: activeRevision,
           slug: newBoardSlug.trim().toLowerCase(),
           title: newBoardTitle.trim() || newBoardSlug.trim(),
+          cols: newBoardCols,
+          max_width: newBoardMaxWidth === "1280px" ? "" : newBoardMaxWidth,
+          row_height_px: newBoardRowHeight,
           kiosk: newBoardKiosk,
           view_access: viewRule,
         }),
@@ -328,7 +490,7 @@
     try {
       await api(`/api/boards/${encodeURIComponent(board.slug)}/layout`, {
         method: "PUT",
-        body: JSON.stringify({ revision: board.revision, groups }),
+        body: JSON.stringify({ revision: activeRevision, items, groups }),
       });
       onSaved();
     } catch (e) {
@@ -337,19 +499,110 @@
       saving = false;
     }
   }
+
+  const containerMaxCSS = $derived(
+    boardMaxWidth === "full" || boardMaxWidth === "100%"
+      ? "100%"
+      : boardMaxWidth
+        ? boardMaxWidth
+        : "var(--container-max)"
+  );
+  const autoRowsCSS = $derived(boardRowHeightPx > 0 ? `${boardRowHeightPx}px` : "auto");
+  const editStudioItem = $derived.by(() => {
+    if (!studioEditLoc) return null;
+    if (studioEditLoc.g < 0) return items[studioEditLoc.i] ?? null;
+    return groups[studioEditLoc.g]?.items[studioEditLoc.i] ?? null;
+  });
 </script>
 
 <svelte:window onkeydown={onWindowKey} />
 
-<div class="edit-wrap">
+{#snippet editTileInner(item: ItemConfig, gIdx: number, iIdx: number, colsInContainer: number)}
+  {@const bounds = sizeBoundsForItem(item, colsInContainer)}
+  {@const spanW = clampSpan(item.w, 3, colsInContainer)}
+  {@const spanH = clampSpan(item.h, 1, 12)}
+  {@const isPinned = Boolean((item.x && item.x > 0) || (item.y && item.y > 0))}
+  <div class="et-bar" role="toolbar" aria-label={`Controls for ${item.name}`}>
+    <button
+      type="button"
+      class="et-grab-btn mono"
+      onkeydown={(ev) => onTileKeyDown(ev, gIdx, iIdx)}
+      title="Keyboard: Space/Enter to grab, Arrows to move, Shift+Arrows to resize"
+    >
+      {spanW}×{spanH}{isPinned ? ` @${item.x || 1},${item.y || 1}` : ""}
+    </button>
+    <div class="et-bar-actions">
+      <button
+        type="button"
+        class="et-mini-btn"
+        class:pin-active={isPinned}
+        onclick={() => { tx.togglePinItem(gIdx, iIdx, item.x || 1, item.y || 1); syncState(isPinned ? "Unpinned tile" : "Pinned tile to grid"); }}
+        title={isPinned ? "Unpin from fixed grid coordinates" : "Pin tile to exact desktop (x, y) grid coordinates"}
+      >
+        {isPinned ? "Unpin" : "Pin"}
+      </button>
+      {#if isPinned}
+        <input
+          class="et-coord mono"
+          type="number"
+          min="1"
+          max={colsInContainer}
+          value={item.x || 1}
+          onchange={(e) => { tx.setItemCoords(gIdx, iIdx, Number((e.currentTarget as HTMLInputElement).value), item.y || 1); syncState(); }}
+          aria-label="Grid X column"
+          title="Start column (X)"
+        />
+        <input
+          class="et-coord mono"
+          type="number"
+          min="1"
+          max="32"
+          value={item.y || 1}
+          onchange={(e) => { tx.setItemCoords(gIdx, iIdx, item.x || 1, Number((e.currentTarget as HTMLInputElement).value)); syncState(); }}
+          aria-label="Grid Y row"
+          title="Start row (Y)"
+        />
+      {/if}
+      <button type="button" class="et-mini-btn" onclick={() => openEditStudio(gIdx, iIdx)}>Edit</button>
+      <button
+        type="button"
+        class="et-mini-btn danger"
+        onclick={() => { tx.removeItem(gIdx, iIdx); syncState("Removed tile"); }}
+        aria-label="Remove tile"
+      >×</button>
+    </div>
+  </div>
+
+  <div class="et-preview" aria-hidden="true">
+    <WidgetCard
+      boardSlug={board.slug}
+      {item}
+      groupCols={colsInContainer}
+      containerStatus={item.container ? containers[item.container] || null : null}
+      inEditWrapper={true}
+      canEdit={true}
+    />
+  </div>
+
+  <button
+    type="button"
+    class="et-resize-handle"
+    title={`Drag corner to resize (min ${bounds.minW}×${bounds.minH}, max ${bounds.maxW}×${bounds.maxH})`}
+    aria-label={`Resize ${item.name}`}
+    onpointerdown={(ev) => startResizeDrag(ev, gIdx, iIdx, item, colsInContainer)}
+  >◢</button>
+{/snippet}
+
+<div class="edit-wrap" style={`max-width:${containerMaxCSS};`}>
   <div class="card edit-toolbar">
     <div class="tb-left">
       <strong>Edit Mode</strong>
-      <span class="tb-sub mono">/b/{board.slug}</span>
+      <span class="tb-sub mono">/b/{board.slug} · {boardCols} cols</span>
       <button class="btn btn-secondary" disabled={!canUndo} onclick={() => { tx.undo(); syncState("Undone"); }}>Undo</button>
       <button class="btn btn-secondary" disabled={!canRedo} onclick={() => { tx.redo(); syncState("Redone"); }}>Redo</button>
-      <button class="btn btn-primary" onclick={() => openAddStudio(0)}>+ Add Tile / Widget</button>
-      <button class="btn btn-secondary" onclick={() => { tx.addGroup("New Group"); syncState("Added group"); }}>+ Group</button>
+      <button class="btn btn-primary" onclick={() => openAddStudio(groups.length > 0 ? 0 : -1)}>+ Add Tile / Widget</button>
+      <button class="btn btn-secondary" onclick={() => { tx.addGroup("New Group", boardCols); syncState("Added group"); }}>+ Group</button>
+      <button class="btn btn-secondary" onclick={openBoardSettings}>⚙ Board</button>
       <button class="btn btn-secondary" onclick={() => (newBoardOpen = true)}>+ New Board</button>
       <button class="btn btn-secondary" onclick={toggleYAML}>{yamlOpen ? "Hide YAML" : "YAML"}</button>
     </div>
@@ -367,21 +620,77 @@
 
   <div class="sr-only" aria-live="polite">{liveAnnouncement}</div>
 
-  <div class="edit-board-grid">
+  <!-- Standalone ungrouped canvas -->
+  <section
+    class="card edit-standalone"
+    class:drop-hover={dropTargetGroupIdx === -1}
+    aria-label="Standalone tiles (ungrouped)"
+    ondragover={(ev) => onContainerDragOver(ev, -1)}
+    ondrop={(ev) => onContainerDrop(ev, -1)}
+    ondragend={() => finishDrag()}
+  >
+    <div class="eg-head">
+      <strong>Standalone Canvas (Ungrouped)</strong>
+      <span class="mono" style="font-size:11px;color:var(--haze);">{items.length} tiles · {boardCols} cols</span>
+      <div class="eg-actions" style="margin-left:auto;">
+        <button type="button" class="btn btn-ghost eg-btn" onclick={() => openAddStudio(-1)}>+ Tile</button>
+      </div>
+    </div>
+    <div
+      class="edit-grid"
+      style={`grid-template-columns: repeat(${boardCols}, minmax(0, 1fr)); grid-auto-rows: ${autoRowsCSS};`}
+      role="list"
+    >
+      {#each items as item, iIdx (item.id)}
+        {@const spanW = clampSpan(item.w, 3, boardCols)}
+        {@const spanH = clampSpan(item.h, 1, 12)}
+        {@const isPinned = Boolean((item.x && item.x > 0) || (item.y && item.y > 0))}
+        <div
+          class="edit-tile"
+          class:pinned-tile={isPinned}
+          class:grabbed={grabbedKey?.g === -1 && grabbedKey?.i === iIdx}
+          class:lifted={draggingItemID === item.id}
+          class:resizing={resizingItemID === item.id}
+          style={isPinned
+            ? `grid-column: ${Math.max(1, item.x || 1)} / span ${spanW}; grid-row: ${Math.max(1, item.y || 1)} / span ${spanH};`
+            : `grid-column: span ${spanW}; grid-row: span ${spanH};`}
+          draggable="true"
+          role="listitem"
+          animate:flip={{ duration: flipDuration }}
+          ondragstart={(ev) => onTileDragStart(ev, item)}
+          ondragover={(ev) => onTileDragOver(ev, -1, item)}
+          ondrop={(ev) => { ev.preventDefault(); ev.stopPropagation(); finishDrag(`Moved ${lastTouchedName}`); }}
+          ondragend={() => finishDrag()}
+          ondblclick={() => openEditStudio(-1, iIdx)}
+        >
+          {@render editTileInner(item, -1, iIdx, boardCols)}
+        </div>
+      {/each}
+      {#if items.length === 0 || draggingItemID}
+        <div class="group-drop-hint" class:active={Boolean(draggingItemID)}>
+          {items.length === 0 ? "Drop tiles here or click + Tile to place widgets directly on the board without a group" : "+ Drop onto standalone canvas"}
+        </div>
+      {/if}
+    </div>
+  </section>
+
+  <!-- Group sections -->
+  <div class="edit-board-grid" style={`grid-template-columns: repeat(${boardCols}, minmax(0, 1fr));`}>
     {#each groups as group, gIdx (group.id || group.name)}
-      {@const gCols = groupColumns(group)}
-      {@const gW = clampSpan(group.w, 12, 12)}
-      {@const gH = clampSpan(group.h, 1, 6)}
+      {@const gCols = groupColumns(group, boardCols)}
+      {@const gW = clampSpan(group.w, boardCols, boardCols)}
+      {@const gH = Math.max(0, Math.min(12, group.h || 0))}
+      {@const widthChoices = [...new Set([Math.max(2, Math.round(boardCols / 3)), Math.round(boardCols / 2), Math.round((boardCols * 2) / 3), boardCols])]}
       <div
         class="card edit-group"
-        class:drop-hover={dropTargetGroupID === (group.id || group.name)}
+        class:drop-hover={dropTargetGroupIdx === gIdx}
         class:dragging-group={draggingGroupID === (group.id || group.name)}
-        style={`grid-column: span ${gW}; grid-row: span ${gH};`}
+        style={`grid-column: span ${gW};${gH > 0 ? ` min-height: ${gH * 150}px;` : ""}`}
         role="region"
         aria-label={`Group ${group.name}`}
         animate:flip={{ duration: flipDuration }}
-        ondragover={(ev) => onGroupSurfaceDragOver(ev, gIdx)}
-        ondrop={(ev) => onGroupSurfaceDrop(ev, gIdx)}
+        ondragover={(ev) => onContainerDragOver(ev, gIdx)}
+        ondrop={(ev) => onContainerDrop(ev, gIdx)}
         ondragend={() => finishDrag()}
       >
         <div class="eg-head">
@@ -395,27 +704,29 @@
           >⋮⋮</button>
           <input class="input eg-name" bind:value={group.name} aria-label="Group name" />
 
-          <div class="eg-size-pills" title="Group width & row span">
-            {#each [4, 6, 8, 12] as wOpt}
+          <div class="eg-size-pills" title="Group width & auto/min height">
+            {#each widthChoices as wOpt}
               <button
                 type="button"
                 class="sz-pill"
                 class:active={gW === wOpt}
-                onclick={() => { tx.resizeGroup(gIdx, wOpt, gH); syncState(`Group width ${wOpt}/12`); }}
-              >{wOpt === 12 ? "Full" : wOpt === 8 ? "⅔" : wOpt === 6 ? "½" : "⅓"}</button>
+                onclick={() => { tx.resizeGroup(gIdx, wOpt, gH); syncState(`Group width ${wOpt}/${boardCols}`); }}
+              >{wOpt === boardCols ? "Full" : wOpt}</button>
             {/each}
             <button
               type="button"
               class="sz-pill"
-              onclick={() => { tx.resizeGroup(gIdx, gW, Math.max(1, gH - 1)); syncState(); }}
-              title="Decrease group row height"
+              onclick={() => { tx.resizeGroup(gIdx, gW, Math.max(0, gH - 1)); syncState(); }}
+              title="Decrease min rows (0 = Auto fit contents)"
             >-H</button>
-            <span class="mono" style="font-size:11px;color:var(--haze);">{gH}r</span>
+            <span class="mono" style="font-size:11px;color:var(--haze);min-width:30px;text-align:center;">
+              {gH === 0 ? "Auto" : `${gH}r`}
+            </span>
             <button
               type="button"
               class="sz-pill"
-              onclick={() => { tx.resizeGroup(gIdx, gW, Math.min(6, gH + 1)); syncState(); }}
-              title="Span multiple rows"
+              onclick={() => { tx.resizeGroup(gIdx, gW, Math.min(12, gH + 1)); syncState(); }}
+              title="Increase min rows"
             >+H</button>
           </div>
 
@@ -427,15 +738,22 @@
 
         <div
           class="edit-grid"
-          style={`grid-template-columns: repeat(${gCols}, minmax(0, 1fr));`}
+          style={`grid-template-columns: repeat(${gCols}, minmax(0, 1fr)); grid-auto-rows: ${autoRowsCSS};`}
           role="list"
         >
           {#each group.items as item, iIdx (item.id)}
+            {@const spanW = clampSpan(item.w, 3, gCols)}
+            {@const spanH = clampSpan(item.h, 1, 12)}
+            {@const isPinned = Boolean((item.x && item.x > 0) || (item.y && item.y > 0))}
             <div
-              class="card edit-tile"
+              class="edit-tile"
+              class:pinned-tile={isPinned}
               class:grabbed={grabbedKey?.g === gIdx && grabbedKey?.i === iIdx}
               class:lifted={draggingItemID === item.id}
-              style={`grid-column: span ${Math.min(gCols, clampSpan(item.w, 3))}; grid-row: span ${clampSpan(item.h, 1, 6)};`}
+              class:resizing={resizingItemID === item.id}
+              style={isPinned
+                ? `grid-column: ${Math.max(1, item.x || 1)} / span ${spanW}; grid-row: ${Math.max(1, item.y || 1)} / span ${spanH};`
+                : `grid-column: span ${spanW}; grid-row: span ${spanH};`}
               draggable="true"
               role="listitem"
               animate:flip={{ duration: flipDuration }}
@@ -445,28 +763,7 @@
               ondragend={() => finishDrag()}
               ondblclick={() => openEditStudio(gIdx, iIdx)}
             >
-              <div class="et-top">
-                <button
-                  type="button"
-                  class="et-grab-btn"
-                  onkeydown={(ev) => onTileKeyDown(ev, gIdx, iIdx)}
-                  aria-label={`Reorder or resize ${item.name}`}
-                >
-                  <strong>{item.name}</strong>
-                </button>
-                <span class="mono et-dim">{clampSpan(item.w, 3)}×{item.h || 1}</span>
-              </div>
-              {#if item.widget?.type}
-                <span class="et-type mono">{item.widget.type}</span>
-              {/if}
-              <div class="et-controls">
-                <button type="button" class="btn btn-secondary et-edit-btn" onclick={() => openEditStudio(gIdx, iIdx)}>Edit</button>
-                <button type="button" class="btn btn-ghost" onclick={() => { tx.resizeItem(gIdx, iIdx, -1, 0); syncState(); }} aria-label="Shrink width">-W</button>
-                <button type="button" class="btn btn-ghost" onclick={() => { tx.resizeItem(gIdx, iIdx, 1, 0); syncState(); }} aria-label="Expand width">+W</button>
-                <button type="button" class="btn btn-ghost" onclick={() => { tx.resizeItem(gIdx, iIdx, 0, -1); syncState(); }} aria-label="Shrink height">-H</button>
-                <button type="button" class="btn btn-ghost" onclick={() => { tx.resizeItem(gIdx, iIdx, 0, 1); syncState(); }} aria-label="Expand height">+H</button>
-                <button type="button" class="btn btn-danger" onclick={() => { tx.removeItem(gIdx, iIdx); syncState("Removed tile"); }} aria-label="Remove tile">×</button>
-              </div>
+              {@render editTileInner(item, gIdx, iIdx, gCols)}
             </div>
           {/each}
 
@@ -482,7 +779,7 @@
 {#if yamlOpen && YamlDrawerComp}
   <YamlDrawerComp
     boardSlug={board.slug}
-    revision={board.revision}
+    revision={activeRevision}
     highlightName={lastTouchedName}
     onSaved={() => onSaved()}
     onClose={() => (yamlOpen = false)}
@@ -492,21 +789,83 @@
 {#if studioOpen}
   <WidgetStudioModal
     {groups}
+    {boardCols}
     initialGroupIdx={studioInitialGroup}
     editGroupIdx={studioEditLoc?.g ?? null}
     editItemIdx={studioEditLoc?.i ?? null}
-    existingItem={studioEditLoc ? groups[studioEditLoc.g]?.items[studioEditLoc.i] ?? null : null}
+    existingItem={editStudioItem}
     onSave={handleStudioSave}
     onDelete={studioEditLoc ? handleStudioDelete : undefined}
     onClose={() => { studioOpen = false; studioEditLoc = null; }}
   />
 {/if}
 
+{#if boardSettingsOpen}
+  <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Board Settings">
+    <form class="card modal-card" onsubmit={submitBoardSettings}>
+      <h3>Board Settings · <span class="mono">/b/{board.slug}</span></h3>
+      <label class="f">
+        <span>Board Title</span>
+        <input class="input" bind:value={editTitle} required />
+      </label>
+      <div class="row-2">
+        <label class="f">
+          <span>Grid Columns</span>
+          <select class="input" bind:value={editCols}>
+            <option value={12}>12 columns (Standard)</option>
+            <option value={16}>16 columns (Dense)</option>
+            <option value={24}>24 columns (Fine / Pro)</option>
+          </select>
+        </label>
+        <label class="f">
+          <span>Max Width</span>
+          <select class="input" bind:value={editMaxWidth}>
+            <option value="1280px">1280px (Default)</option>
+            <option value="1440px">1440px (Wide)</option>
+            <option value="full">100% (Ultrawide / Full)</option>
+          </select>
+        </label>
+      </div>
+      <div class="row-2">
+        <label class="f">
+          <span>Row Height</span>
+          <select class="input" bind:value={editRowHeight}>
+            <option value={0}>Auto (fit widget content)</option>
+            <option value={88}>Compact (88px)</option>
+            <option value={110}>Standard (110px)</option>
+            <option value={136}>Tall (136px)</option>
+          </select>
+        </label>
+        <label class="f">
+          <span>Visibility</span>
+          <select class="input" bind:value={editView}>
+            <option value="public">Public</option>
+            <option value="authenticated">Signed-in users only</option>
+            <option value="admin">Admins only</option>
+          </select>
+        </label>
+      </div>
+      <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
+        <input type="checkbox" bind:checked={editKiosk} /> Enable Kiosk mode (hides topbar & controls)
+      </label>
+      {#if metaErr}
+        <div class="err-banner">{metaErr}</div>
+      {/if}
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+        <button type="button" class="btn btn-ghost" onclick={() => (boardSettingsOpen = false)}>Cancel</button>
+        <button type="submit" class="btn btn-primary" disabled={savingMeta}>
+          {savingMeta ? "Saving..." : "Apply Board Settings"}
+        </button>
+      </div>
+    </form>
+  </div>
+{/if}
+
 {#if newBoardOpen}
   <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Create new board">
     <form class="card modal-card" onsubmit={submitNewBoard}>
       <h3>Create New Board</h3>
-      <p class="hint">Adds a board tab (<code class="mono">/b/&lt;slug&gt;</code>) to <code class="mono">deck.yaml</code>. Single-board layouts migrate safely to <code class="mono">boards.main</code>.</p>
+      <p class="hint">Adds a board tab (<code class="mono">/b/&lt;slug&gt;</code>) to <code class="mono">deck.yaml</code>.</p>
       <label class="f">
         <span>Title</span>
         <input class="input" bind:value={newBoardTitle} placeholder="e.g. Family, Media, Kiosk" required />
@@ -521,16 +880,45 @@
           required
         />
       </label>
-      <label class="f">
-        <span>Visibility</span>
-        <select class="input" bind:value={newBoardView}>
-          <option value="public">Public (anyone who can open Deck)</option>
-          <option value="authenticated">Signed-in users only</option>
-          <option value="admin">Admins only</option>
-        </select>
-      </label>
+      <div class="row-2">
+        <label class="f">
+          <span>Columns</span>
+          <select class="input" bind:value={newBoardCols}>
+            <option value={12}>12 cols</option>
+            <option value={16}>16 cols</option>
+            <option value={24}>24 cols</option>
+          </select>
+        </label>
+        <label class="f">
+          <span>Max Width</span>
+          <select class="input" bind:value={newBoardMaxWidth}>
+            <option value="1280px">1280px</option>
+            <option value="1440px">1440px</option>
+            <option value="full">100% Full</option>
+          </select>
+        </label>
+      </div>
+      <div class="row-2">
+        <label class="f">
+          <span>Row Height</span>
+          <select class="input" bind:value={newBoardRowHeight}>
+            <option value={0}>Auto</option>
+            <option value={88}>Compact (88px)</option>
+            <option value={110}>Standard (110px)</option>
+            <option value={136}>Tall (136px)</option>
+          </select>
+        </label>
+        <label class="f">
+          <span>Visibility</span>
+          <select class="input" bind:value={newBoardView}>
+            <option value="public">Public</option>
+            <option value="authenticated">Signed-in users</option>
+            <option value="admin">Admins only</option>
+          </select>
+        </label>
+      </div>
       <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
-        <input type="checkbox" bind:checked={newBoardKiosk} /> Enable Kiosk mode by default (hides topbar & controls)
+        <input type="checkbox" bind:checked={newBoardKiosk} /> Enable Kiosk mode by default
       </label>
       {#if newBoardErr}
         <div class="err-banner">{newBoardErr}</div>
@@ -547,7 +935,6 @@
 
 <style>
   .edit-wrap {
-    max-width: var(--container-max);
     margin: 0 auto;
     padding: 20px;
     display: flex;
@@ -584,9 +971,15 @@
     color: var(--adrift-text);
     font-size: 13px;
   }
+  .edit-standalone {
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    border: 1px dashed var(--rope-strong);
+  }
   .edit-board-grid {
     display: grid;
-    grid-template-columns: repeat(12, minmax(0, 1fr));
     grid-auto-flow: dense;
     gap: 16px;
     align-items: start;
@@ -596,10 +989,10 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    min-height: 150px;
     border: 1px dashed var(--rope-strong);
     transition: border-color 140ms ease, background-color 140ms ease;
   }
+  .edit-standalone.drop-hover,
   .edit-group.drop-hover {
     border-color: var(--compass);
     background: color-mix(in srgb, var(--compass) 7%, var(--card-bg));
@@ -666,59 +1059,103 @@
     align-content: start;
   }
   .edit-tile {
-    padding: 10px 12px;
+    position: relative;
     cursor: grab;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    min-height: 92px;
+    border-radius: 12px;
+    outline: 1px solid var(--rope-strong);
     transition: transform 140ms ease, box-shadow 140ms ease, opacity 140ms ease;
+  }
+  .edit-tile.pinned-tile {
+    outline: 1.5px solid var(--compass);
   }
   .edit-tile.lifted {
     opacity: 0.45;
     box-shadow: 0 0 0 2px var(--compass);
   }
+  .edit-tile.resizing {
+    outline: 2px solid var(--compass);
+    z-index: 4;
+  }
   .edit-tile.grabbed {
     box-shadow: 0 0 0 2px var(--compass), 0 0 0 6px var(--compass-wash);
   }
-  .et-top {
+  .et-bar {
+    position: relative;
+    z-index: 2;
     display: flex;
     justify-content: space-between;
     align-items: center;
     gap: 6px;
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--rope);
+    background: color-mix(in srgb, var(--pier-raised) 88%, transparent);
+    border-radius: 12px 12px 0 0;
   }
   .et-grab-btn {
     border: none;
     background: transparent;
-    padding: 2px 4px;
-    border-radius: 6px;
+    padding: 0;
     cursor: grab;
-    text-align: left;
-    color: var(--foam);
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .et-dim {
-    font-size: 11px;
-    color: var(--haze);
-    flex-shrink: 0;
-  }
-  .et-type {
     font-size: 10px;
-    color: var(--compass-text);
+    color: var(--haze);
   }
-  .et-controls {
+  .et-bar-actions {
     display: flex;
+    align-items: center;
     gap: 4px;
     flex-wrap: wrap;
-    margin-top: auto;
   }
-  .et-controls .btn {
-    height: 26px;
-    padding: 0 7px;
-    font-size: 11px;
+  .et-mini-btn {
+    border: 1px solid var(--rope-strong);
+    background: var(--pier);
+    color: var(--mist);
+    border-radius: 5px;
+    padding: 1px 6px;
+    font-size: 10px;
+    cursor: pointer;
   }
-  .et-edit-btn {
+  .et-mini-btn.pin-active {
+    border-color: var(--compass);
+    background: var(--compass-wash);
+    color: var(--compass-text);
+    font-weight: 600;
+  }
+  .et-mini-btn.danger {
+    color: var(--adrift-text);
+  }
+  .et-coord {
+    width: 34px;
+    height: 20px;
+    padding: 0 4px;
+    font-size: 10px;
+    border: 1px solid var(--rope-strong);
+    background: var(--well);
+    color: var(--foam);
+    border-radius: 4px;
+  }
+  .et-preview {
+    pointer-events: none;
+    flex: 1;
+    display: flex;
+    min-height: 0;
+  }
+  .et-resize-handle {
+    position: absolute;
+    right: 2px;
+    bottom: 2px;
+    z-index: 3;
+    border: none;
+    background: transparent;
+    color: var(--haze);
+    cursor: nwse-resize;
+    font-size: 12px;
+    line-height: 1;
+    padding: 3px 4px;
+  }
+  .et-resize-handle:hover {
     color: var(--compass-text);
   }
   .group-drop-hint {
@@ -754,7 +1191,7 @@
   }
   .modal-card {
     width: 100%;
-    max-width: 440px;
+    max-width: 460px;
     padding: 20px;
     display: flex;
     flex-direction: column;
@@ -762,6 +1199,11 @@
   }
   .modal-card h3 {
     margin: 0;
+  }
+  .row-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
   }
   .f {
     display: flex;
@@ -776,16 +1218,28 @@
   }
   @media (max-width: 1023px) {
     .edit-board-grid {
-      grid-template-columns: repeat(6, minmax(0, 1fr));
+      grid-template-columns: repeat(6, minmax(0, 1fr)) !important;
+    }
+    .edit-grid {
+      grid-template-columns: repeat(6, minmax(0, 1fr)) !important;
+      grid-auto-rows: auto !important;
     }
     .edit-group {
       grid-column: 1 / -1 !important;
+      min-height: 0 !important;
+    }
+    .edit-tile {
+      grid-column: span 6 !important;
       grid-row: span 1 !important;
     }
   }
   @media (max-width: 639px) {
-    .edit-board-grid {
-      grid-template-columns: 1fr;
+    .edit-board-grid,
+    .edit-grid {
+      grid-template-columns: 1fr !important;
+    }
+    .edit-tile {
+      grid-column: span 1 !important;
     }
   }
 </style>

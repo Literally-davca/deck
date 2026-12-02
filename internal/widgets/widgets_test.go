@@ -3,6 +3,7 @@ package widgets
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -220,5 +221,120 @@ func TestHomeAssistantEntityActionWebhookAndWoL(t *testing.T) {
 		if pkt[i] != 0xFF {
 			t.Fatalf("expected 0xFF header at %d", i)
 		}
+	}
+}
+
+func TestBeszelProxmoxTailscaleSpeedtestTabsAndWoLProbe(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/collections/users/auth-with-password", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"token":"beszel-jwt-123"}`))
+	})
+	mux.HandleFunc("/api/collections/systems/records", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer beszel-jwt-123" && r.Header.Get("Authorization") != "beszel-jwt-123" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"items":[{"id":"sys1","name":"pve1","status":"up","info":{"cpu":24,"mp":48,"dp":61,"t":45}}]}`))
+	})
+	mux.HandleFunc("/api2/json/cluster/resources", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "PVEAPITOKEN=") {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"type":"node","status":"online","cpu":0.25,"mem":40,"maxmem":100},{"type":"qemu","status":"running"},{"type":"lxc","status":"stopped"}]}`))
+	})
+	mux.HandleFunc("/api/v2/tailnet/-/devices", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer ts-secret" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"devices":[{"hostname":"nas","addresses":["100.64.0.2"],"lastSeen":"2099-01-01T00:00:00Z"}]}`))
+	})
+	mux.HandleFunc("/api/v1/results/latest", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"download":512.4,"upload":128.2,"ping":9}}`))
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	svc := NewService(t.TempDir())
+	secrets := &config.Secrets{Keys: map[string]string{
+		"bz_user": "admin@local",
+		"bz_pass": "secret",
+		"pve_tok": "root@pam!deck=uuid",
+		"ts_tok":  "ts-secret",
+	}}
+	cfg := &config.DeckConfig{Version: 1}
+	board := &config.BoardSpec{Slug: "main"}
+
+	// Beszel overview + single
+	bzRes := svc.EvaluateWidget(context.Background(), cfg, secrets, board, &config.ItemConfig{
+		ID:     "bz1",
+		Widget: &config.WidgetConfig{Type: "beszel", URL: ts.URL, Username: "${secret:bz_user}", Password: "${secret:bz_pass}"},
+	}, true)
+	if bzRes.Error != "" {
+		t.Fatalf("beszel overview error: %s", bzRes.Error)
+	}
+	bzMap := bzRes.Data.(map[string]any)
+	if bzMap["online"] != 1 || bzMap["total"] != 1 {
+		t.Fatalf("unexpected beszel overview: %+v", bzMap)
+	}
+
+	bzSingle := svc.EvaluateWidget(context.Background(), cfg, secrets, board, &config.ItemConfig{
+		ID:     "bz2",
+		Widget: &config.WidgetConfig{Type: "beszel", URL: ts.URL, Username: "${secret:bz_user}", Password: "${secret:bz_pass}", Options: map[string]any{"system": "pve1"}},
+	}, true)
+	if bzSingle.Error != "" || bzSingle.Data.(map[string]any)["mode"] != "single" {
+		t.Fatalf("unexpected beszel single: err=%s data=%+v", bzSingle.Error, bzSingle.Data)
+	}
+
+	// Proxmox
+	pveRes := svc.EvaluateWidget(context.Background(), cfg, secrets, board, &config.ItemConfig{
+		ID:     "pve",
+		Widget: &config.WidgetConfig{Type: "proxmox", URL: ts.URL, Token: "${secret:pve_tok}"},
+	}, true)
+	if pveRes.Error != "" {
+		t.Fatalf("proxmox error: %s", pveRes.Error)
+	}
+
+	// Tailscale
+	tsRes := svc.EvaluateWidget(context.Background(), cfg, secrets, board, &config.ItemConfig{
+		ID:     "ts",
+		Widget: &config.WidgetConfig{Type: "tailscale", URL: ts.URL, Token: "${secret:ts_tok}"},
+	}, true)
+	if tsRes.Error != "" || tsRes.Data.(map[string]any)["online"] != 1 {
+		t.Fatalf("tailscale err=%s data=%+v", tsRes.Error, tsRes.Data)
+	}
+
+	// Speedtest Tracker + Stacked Tabs
+	tabItem := &config.ItemConfig{
+		ID: "stack",
+		Widget: &config.WidgetConfig{
+			Type: "tabs",
+			Tabs: []config.TabWidgetConfig{
+				{Label: "Tailnet", Widget: config.WidgetConfig{Type: "tailscale", URL: ts.URL, Token: "${secret:ts_tok}"}},
+				{Label: "Speed", Widget: config.WidgetConfig{Type: "speedtest-tracker", URL: ts.URL}},
+			},
+		},
+	}
+	tabRes := svc.EvaluateWidgetTab(context.Background(), cfg, secrets, board, tabItem, 1, true)
+	tabMap := tabRes.Data.(map[string]any)
+	if tabMap["active_tab"] != 1 || tabMap["tab_type"] != "speedtest-tracker" || tabMap["tab_error"] != "" {
+		t.Fatalf("unexpected tabs evaluation: %+v", tabMap)
+	}
+
+	// ProbeWoLHost HTTP + TCP loopback
+	httpProbe := svc.ProbeWoLHost(context.Background(), ts.URL+"/api/v1/results/latest", 0)
+	if httpProbe["online"] != true {
+		t.Fatalf("expected HTTP WoL probe online, got %+v", httpProbe)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+	tcpProbe := svc.ProbeWoLHost(context.Background(), "127.0.0.1", port)
+	if tcpProbe["online"] != true {
+		t.Fatalf("expected TCP loopback WoL probe online, got %+v", tcpProbe)
 	}
 }

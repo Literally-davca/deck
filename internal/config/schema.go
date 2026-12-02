@@ -18,6 +18,11 @@ type DeckConfig struct {
 	Discovery    DiscoveryConfig       `yaml:"discovery,omitempty" json:"discovery"`
 	Integrations IntegrationsConfig    `yaml:"integrations,omitempty" json:"integrations,omitempty"`
 	PinnedLinks  []PinnedLinkConfig    `yaml:"pinned_links,omitempty" json:"pinned_links,omitempty"`
+	Cols         int                   `yaml:"cols,omitempty" json:"cols,omitempty"`
+	MaxWidth     string                `yaml:"max_width,omitempty" json:"max_width,omitempty"`
+	RowHeightPx  int                   `yaml:"row_height_px,omitempty" json:"row_height_px,omitempty"`
+	Rows         int                   `yaml:"rows,omitempty" json:"rows,omitempty"`
+	Items        []ItemConfig          `yaml:"items,omitempty" json:"items,omitempty"`
 	Groups       []GroupConfig         `yaml:"groups,omitempty" json:"groups,omitempty"`
 	Boards       map[string]*BoardSpec `yaml:"boards,omitempty" json:"boards,omitempty"`
 	BoardOrder   []string              `yaml:"-" json:"board_order,omitempty"`
@@ -115,13 +120,18 @@ type MoorageSourceConfig struct {
 
 // BoardSpec defines one named board when multi-board mode is active.
 type BoardSpec struct {
-	Slug       string         `yaml:"-" json:"slug"`
-	Title      string         `yaml:"title,omitempty" json:"title"`
-	Kiosk      bool           `yaml:"kiosk,omitempty" json:"kiosk,omitempty"`
-	KioskToken string         `yaml:"kiosk_token,omitempty" json:"-"`
-	Access     BoardAccess    `yaml:"access,omitempty" json:"access"`
-	Groups     []GroupConfig  `yaml:"groups,omitempty" json:"groups"`
-	SourceFile string         `yaml:"-" json:"source_file,omitempty"`
+	Slug        string         `yaml:"-" json:"slug"`
+	Title       string         `yaml:"title,omitempty" json:"title"`
+	Kiosk       bool           `yaml:"kiosk,omitempty" json:"kiosk,omitempty"`
+	KioskToken  string         `yaml:"kiosk_token,omitempty" json:"-"`
+	Cols        int            `yaml:"cols,omitempty" json:"cols,omitempty"`
+	MaxWidth    string         `yaml:"max_width,omitempty" json:"max_width,omitempty"`
+	RowHeightPx int            `yaml:"row_height_px,omitempty" json:"row_height_px,omitempty"`
+	Rows        int            `yaml:"rows,omitempty" json:"rows,omitempty"`
+	Access      BoardAccess    `yaml:"access,omitempty" json:"access"`
+	Items       []ItemConfig   `yaml:"items,omitempty" json:"items,omitempty"`
+	Groups      []GroupConfig  `yaml:"groups,omitempty" json:"groups"`
+	SourceFile  string         `yaml:"-" json:"source_file,omitempty"`
 }
 
 // BoardAccess controls per-board view and edit permissions.
@@ -141,25 +151,36 @@ type GroupConfig struct {
 	Items     []ItemConfig `yaml:"items,omitempty" json:"items"`
 }
 
-// ItemConfig is either a service tile, bookmark, or widget card inside a group.
+// ItemConfig is either a service tile, bookmark, or widget card inside a group or standalone on a board.
 type ItemConfig struct {
-	ID          string        `yaml:"id,omitempty" json:"id"`
-	Name        string        `yaml:"name" json:"name"`
-	Href        string        `yaml:"href,omitempty" json:"href,omitempty"`
-	Icon        string        `yaml:"icon,omitempty" json:"icon,omitempty"`
-	IconColor   string        `yaml:"icon_color,omitempty" json:"icon_color,omitempty"`
-	Style       string        `yaml:"style,omitempty" json:"style,omitempty"` // card | button
-	Color       string        `yaml:"color,omitempty" json:"color,omitempty"`
-	Description string        `yaml:"description,omitempty" json:"description,omitempty"`
-	Container   string        `yaml:"container,omitempty" json:"container,omitempty"`
-	Ping        string        `yaml:"ping,omitempty" json:"ping,omitempty"`
-	W           int           `yaml:"w,omitempty" json:"w,omitempty"`
-	H           int           `yaml:"h,omitempty" json:"h,omitempty"`
-	X           *int          `yaml:"x,omitempty" json:"x,omitempty"`
-	Y           *int          `yaml:"y,omitempty" json:"y,omitempty"`
-	SourceFile  string        `yaml:"-" json:"source_file,omitempty"`
-	Discovered  bool          `yaml:"-" json:"discovered,omitempty"`
-	Widget      *WidgetConfig `yaml:"widget,omitempty" json:"widget,omitempty"`
+	ID           string        `yaml:"id,omitempty" json:"id"`
+	Name         string        `yaml:"name" json:"name"`
+	Href         string        `yaml:"href,omitempty" json:"href,omitempty"`
+	Icon         string        `yaml:"icon,omitempty" json:"icon,omitempty"`
+	IconColor    string        `yaml:"icon_color,omitempty" json:"icon_color,omitempty"`
+	Style        string        `yaml:"style,omitempty" json:"style,omitempty"` // card | button
+	Color        string        `yaml:"color,omitempty" json:"color,omitempty"`
+	Description  string        `yaml:"description,omitempty" json:"description,omitempty"`
+	Container    string        `yaml:"container,omitempty" json:"container,omitempty"`
+	Ping         string        `yaml:"ping,omitempty" json:"ping,omitempty"`
+	HideOnMobile bool          `yaml:"hide_on_mobile,omitempty" json:"hide_on_mobile,omitempty"`
+	W            int           `yaml:"w,omitempty" json:"w,omitempty"`
+	H            int           `yaml:"h,omitempty" json:"h,omitempty"`
+	MinW         int           `yaml:"min_w,omitempty" json:"min_w,omitempty"`
+	MaxW         int           `yaml:"max_w,omitempty" json:"max_w,omitempty"`
+	MinH         int           `yaml:"min_h,omitempty" json:"min_h,omitempty"`
+	MaxH         int           `yaml:"max_h,omitempty" json:"max_h,omitempty"`
+	X            *int          `yaml:"x,omitempty" json:"x,omitempty"`
+	Y            *int          `yaml:"y,omitempty" json:"y,omitempty"`
+	SourceFile   string        `yaml:"-" json:"source_file,omitempty"`
+	Discovered   bool          `yaml:"-" json:"discovered,omitempty"`
+	Widget       *WidgetConfig `yaml:"widget,omitempty" json:"widget,omitempty"`
+}
+
+// TabWidgetConfig represents one sub-widget tab inside a stacked `type: tabs` card.
+type TabWidgetConfig struct {
+	Label  string       `yaml:"label" json:"label"`
+	Widget WidgetConfig `yaml:"widget" json:"widget"`
 }
 
 // WidgetConfig configures a server-proxied widget attached to a tile or standalone card.
@@ -182,6 +203,7 @@ type WidgetConfig struct {
 	Confirm      bool              `yaml:"confirm,omitempty" json:"confirm,omitempty"`
 	ConfirmText  string            `yaml:"confirm_text,omitempty" json:"confirm_text,omitempty"`
 	Fields       []WidgetFieldSpec `yaml:"fields,omitempty" json:"fields,omitempty"`
+	Tabs         []TabWidgetConfig `yaml:"tabs,omitempty" json:"tabs,omitempty"`
 	Options      map[string]any    `yaml:"options,omitempty" json:"options,omitempty"`
 	HasSecrets   bool              `yaml:"-" json:"has_secrets,omitempty"`
 }
@@ -197,11 +219,16 @@ type WidgetFieldSpec struct {
 func (c *DeckConfig) EffectiveBoards() []*BoardSpec {
 	if len(c.Boards) == 0 {
 		return []*BoardSpec{{
-			Slug:       "main",
-			Title:      fallbackStr(c.Title, "Deck"),
-			Access:     BoardAccess{View: c.defaultViewRule(), Edit: []string{"role:admin", "role:editor"}},
-			Groups:     c.Groups,
-			SourceFile: "deck.yaml",
+			Slug:        "main",
+			Title:       fallbackStr(c.Title, "Deck"),
+			Cols:        c.Cols,
+			MaxWidth:    c.MaxWidth,
+			RowHeightPx: c.RowHeightPx,
+			Rows:        c.Rows,
+			Access:      BoardAccess{View: c.defaultViewRule(), Edit: []string{"role:admin", "role:editor"}},
+			Items:       c.Items,
+			Groups:      c.Groups,
+			SourceFile:  "deck.yaml",
 		}}
 	}
 	order := c.BoardOrder
@@ -267,9 +294,21 @@ func (c *DeckConfig) Validate() error {
 			return fmt.Errorf("duplicate board slug %q", slug)
 		}
 		seenSlugs[slug] = true
+		if err := validateBoardDimensions(b.Cols, b.RowHeightPx, b.Rows); err != nil {
+			return fmt.Errorf("board %q: %w", slug, err)
+		}
+		if err := validateItems(b.Items); err != nil {
+			return fmt.Errorf("board %q: %w", slug, err)
+		}
 		if err := validateGroups(b.Groups); err != nil {
 			return fmt.Errorf("board %q: %w", slug, err)
 		}
+	}
+	if err := validateBoardDimensions(c.Cols, c.RowHeightPx, c.Rows); err != nil {
+		return err
+	}
+	if err := validateItems(c.Items); err != nil {
+		return err
 	}
 	if err := validateGroups(c.Groups); err != nil {
 		return err
@@ -280,26 +319,46 @@ func (c *DeckConfig) Validate() error {
 	return nil
 }
 
+func validateBoardDimensions(cols, rowHeightPx, rows int) error {
+	if cols != 0 && (cols < 4 || cols > 24) {
+		return fmt.Errorf("cols=%d must be 0 or 4..24", cols)
+	}
+	if rowHeightPx != 0 && (rowHeightPx < 40 || rowHeightPx > 240) {
+		return fmt.Errorf("row_height_px=%d must be 0 or 40..240", rowHeightPx)
+	}
+	if rows < 0 || rows > 64 {
+		return fmt.Errorf("rows=%d must be 0..64", rows)
+	}
+	return nil
+}
+
+func validateItems(items []ItemConfig) error {
+	for j := range items {
+		it := &items[j]
+		if it.W < 0 || it.W > 24 {
+			return fmt.Errorf("item %q width w=%d must be 0..24", it.Name, it.W)
+		}
+		if it.H < 0 || it.H > 12 {
+			return fmt.Errorf("item %q height h=%d must be 0..12", it.Name, it.H)
+		}
+	}
+	return nil
+}
+
 func validateGroups(groups []GroupConfig) error {
 	for i := range groups {
 		g := &groups[i]
-		if g.W < 0 || g.W > 12 {
-			return fmt.Errorf("group %q width w=%d must be 0..12", g.Name, g.W)
+		if g.W < 0 || g.W > 24 {
+			return fmt.Errorf("group %q width w=%d must be 0..24", g.Name, g.W)
 		}
 		if g.H < 0 || g.H > 12 {
 			return fmt.Errorf("group %q height h=%d must be 0..12", g.Name, g.H)
 		}
-		if g.Cols < 0 || g.Cols > 12 {
-			return fmt.Errorf("group %q cols=%d must be 0..12", g.Name, g.Cols)
+		if g.Cols < 0 || g.Cols > 24 {
+			return fmt.Errorf("group %q cols=%d must be 0..24", g.Name, g.Cols)
 		}
-		for j := range g.Items {
-			it := &g.Items[j]
-			if it.W < 0 || it.W > 12 {
-				return fmt.Errorf("item %q width w=%d must be 0..12", it.Name, it.W)
-			}
-			if it.H < 0 || it.H > 12 {
-				return fmt.Errorf("item %q height h=%d must be 0..12", it.Name, it.H)
-			}
+		if err := validateItems(g.Items); err != nil {
+			return err
 		}
 	}
 	return nil

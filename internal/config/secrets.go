@@ -180,6 +180,7 @@ func CleanConfigForClient(src *DeckConfig) *DeckConfig {
 		hc.Token = ""
 		cp.Integrations.HomeAssistant = &hc
 	}
+	cp.Items = cleanItems(src.Items)
 	cp.Groups = cleanGroups(src.Groups)
 	if len(src.Boards) > 0 {
 		cp.Boards = make(map[string]*BoardSpec, len(src.Boards))
@@ -189,6 +190,7 @@ func CleanConfigForClient(src *DeckConfig) *DeckConfig {
 			}
 			bc := *b
 			bc.KioskToken = ""
+			bc.Items = cleanItems(b.Items)
 			bc.Groups = cleanGroups(b.Groups)
 			cp.Boards[k] = &bc
 		}
@@ -203,39 +205,58 @@ func cleanGroups(in []GroupConfig) []GroupConfig {
 	out := make([]GroupConfig, len(in))
 	for i, g := range in {
 		gc := g
-		if len(g.Items) > 0 {
-			gc.Items = make([]ItemConfig, len(g.Items))
-			for j, it := range g.Items {
-				ic := it
-				if it.Widget != nil {
-					wc := *it.Widget
-					wc.HasSecrets = wc.APIKey != "" || wc.Password != "" || wc.Token != "" || len(wc.Headers) > 0
-					wc.APIKey = ""
-					wc.Username = ""
-					wc.Password = ""
-					wc.Token = ""
-					wc.Headers = nil
-					// Keep Options sanitized for keys matching common secret field names.
-					if len(wc.Options) > 0 {
-						cleanOpts := make(map[string]any, len(wc.Options))
-						for ok, ov := range wc.Options {
-							low := strings.ToLower(ok)
-							if strings.Contains(low, "secret") || strings.Contains(low, "token") || strings.Contains(low, "password") || strings.Contains(low, "apikey") {
-								wc.HasSecrets = true
-								continue
-							}
-							cleanOpts[ok] = ov
-						}
-						wc.Options = cleanOpts
-					}
-					ic.Widget = &wc
-				}
-				gc.Items[j] = ic
-			}
-		}
+		gc.Items = cleanItems(g.Items)
 		out[i] = gc
 	}
 	return out
+}
+
+func cleanItems(in []ItemConfig) []ItemConfig {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]ItemConfig, len(in))
+	for j, it := range in {
+		ic := it
+		if it.Widget != nil {
+			wc := cleanWidget(*it.Widget)
+			ic.Widget = &wc
+		}
+		out[j] = ic
+	}
+	return out
+}
+
+func cleanWidget(w WidgetConfig) WidgetConfig {
+	wc := w
+	wc.HasSecrets = wc.APIKey != "" || wc.Password != "" || wc.Token != "" || len(wc.Headers) > 0
+	wc.APIKey = ""
+	wc.Username = ""
+	wc.Password = ""
+	wc.Token = ""
+	wc.Headers = nil
+	if len(wc.Options) > 0 {
+		cleanOpts := make(map[string]any, len(wc.Options))
+		for ok, ov := range wc.Options {
+			low := strings.ToLower(ok)
+			if strings.Contains(low, "secret") || strings.Contains(low, "token") || strings.Contains(low, "password") || strings.Contains(low, "apikey") {
+				wc.HasSecrets = true
+				continue
+			}
+			cleanOpts[ok] = ov
+		}
+		wc.Options = cleanOpts
+	}
+	if len(w.Tabs) > 0 {
+		wc.Tabs = make([]TabWidgetConfig, len(w.Tabs))
+		for ti, tb := range w.Tabs {
+			wc.Tabs[ti] = TabWidgetConfig{
+				Label:  tb.Label,
+				Widget: cleanWidget(tb.Widget),
+			}
+		}
+	}
+	return wc
 }
 
 func cloneStringSliceMap(m map[string][]string) map[string][]string {

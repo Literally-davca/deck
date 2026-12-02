@@ -4,29 +4,52 @@ export function cloneGroups(groups: GroupConfig[]): GroupConfig[] {
   return JSON.parse(JSON.stringify(groups || []));
 }
 
-export function clampSpan(v: number | undefined, fallback = 3, max = 12): number {
+export function cloneItems(items: ItemConfig[]): ItemConfig[] {
+  return JSON.parse(JSON.stringify(items || []));
+}
+
+export function clampSpan(v: number | undefined, fallback = 3, max = 24): number {
   const n = v && v > 0 ? v : fallback;
   return Math.max(1, Math.min(max, n));
 }
 
-export function groupColumns(g: Pick<GroupConfig, "w" | "cols"> | undefined): number {
-  if (!g) return 12;
-  if (g.cols && g.cols > 0) return clampSpan(g.cols, 12, 12);
-  return clampSpan(g.w, 12, 12);
+export function groupColumns(g: Pick<GroupConfig, "w" | "cols"> | undefined, boardCols = 12): number {
+  const maxC = clampSpan(boardCols, 12, 24);
+  if (!g) return maxC;
+  if (g.cols && g.cols > 0) return clampSpan(g.cols, maxC, maxC);
+  return clampSpan(g.w, maxC, maxC);
+}
+
+interface TransactionSnapshot {
+  items: ItemConfig[];
+  groups: GroupConfig[];
+}
+
+export interface SizeBounds {
+  minW: number;
+  maxW: number;
+  minH: number;
+  maxH: number;
 }
 
 export class GridTransaction {
-  private undoStack: GroupConfig[][] = [];
-  private redoStack: GroupConfig[][] = [];
-  private dragPendingSnapshot: GroupConfig[] | null = null;
+  private undoStack: TransactionSnapshot[] = [];
+  private redoStack: TransactionSnapshot[] = [];
+  private dragPendingSnapshot: TransactionSnapshot | null = null;
+  public items: ItemConfig[];
   public groups: GroupConfig[];
 
-  constructor(initial: GroupConfig[]) {
-    this.groups = cloneGroups(initial);
+  constructor(initialGroups: GroupConfig[], initialItems: ItemConfig[] = []) {
+    this.groups = cloneGroups(initialGroups);
+    this.items = cloneItems(initialItems);
+  }
+
+  private capture(): TransactionSnapshot {
+    return { items: cloneItems(this.items), groups: cloneGroups(this.groups) };
   }
 
   private snapshot() {
-    this.undoStack.push(cloneGroups(this.groups));
+    this.undoStack.push(this.capture());
     if (this.undoStack.length > 40) this.undoStack.shift();
     this.redoStack = [];
   }
@@ -39,29 +62,29 @@ export class GridTransaction {
     return this.redoStack.length > 0;
   }
 
-  undo(): GroupConfig[] {
+  undo(): void {
     const prev = this.undoStack.pop();
-    if (!prev) return this.groups;
-    this.redoStack.push(cloneGroups(this.groups));
-    this.groups = prev;
-    return this.groups;
+    if (!prev) return;
+    this.redoStack.push(this.capture());
+    this.items = prev.items;
+    this.groups = prev.groups;
   }
 
-  redo(): GroupConfig[] {
+  redo(): void {
     const next = this.redoStack.pop();
-    if (!next) return this.groups;
-    this.undoStack.push(cloneGroups(this.groups));
-    this.groups = next;
-    return this.groups;
+    if (!next) return;
+    this.undoStack.push(this.capture());
+    this.items = next.items;
+    this.groups = next.groups;
   }
 
   beginDrag() {
-    this.dragPendingSnapshot = cloneGroups(this.groups);
+    this.dragPendingSnapshot = this.capture();
   }
 
   commitDrag() {
     if (!this.dragPendingSnapshot) return;
-    if (JSON.stringify(this.dragPendingSnapshot) !== JSON.stringify(this.groups)) {
+    if (JSON.stringify(this.dragPendingSnapshot) !== JSON.stringify(this.capture())) {
       this.undoStack.push(this.dragPendingSnapshot);
       if (this.undoStack.length > 40) this.undoStack.shift();
       this.redoStack = [];
@@ -69,100 +92,148 @@ export class GridTransaction {
     this.dragPendingSnapshot = null;
   }
 
-  cancelDrag(): GroupConfig[] {
+  cancelDrag() {
     if (this.dragPendingSnapshot) {
-      this.groups = this.dragPendingSnapshot;
+      this.items = this.dragPendingSnapshot.items;
+      this.groups = this.dragPendingSnapshot.groups;
       this.dragPendingSnapshot = null;
     }
-    return this.groups;
   }
 
-  moveItem(fromGroup: number, fromIdx: number, toGroup: number, toIdx: number, recordUndo = true): GroupConfig[] {
-    if (!this.groups[fromGroup] || !this.groups[toGroup]) return this.groups;
-    const items = this.groups[fromGroup].items;
-    if (fromIdx < 0 || fromIdx >= items.length) return this.groups;
-    if (fromGroup === toGroup && fromIdx === toIdx) return this.groups;
+  private listFor(groupIdx: number): ItemConfig[] | undefined {
+    if (groupIdx === -1) return this.items;
+    return this.groups[groupIdx]?.items;
+  }
+
+  // groupIdx === -1 targets standalone board items outside any group.
+  moveItem(fromGroup: number, fromIdx: number, toGroup: number, toIdx: number, recordUndo = true): void {
+    const src = this.listFor(fromGroup);
+    const dst = this.listFor(toGroup);
+    if (!src || !dst) return;
+    if (fromIdx < 0 || fromIdx >= src.length) return;
+    if (fromGroup === toGroup && fromIdx === toIdx) return;
     if (recordUndo) this.snapshot();
-    const [moved] = items.splice(fromIdx, 1);
-    const dest = this.groups[toGroup].items;
-    const bounded = Math.max(0, Math.min(dest.length, toIdx));
-    dest.splice(bounded, 0, moved);
-    return this.groups;
+    const [moved] = src.splice(fromIdx, 1);
+    const bounded = Math.max(0, Math.min(dst.length, toIdx));
+    dst.splice(bounded, 0, moved);
   }
 
-  resizeItem(groupIdx: number, itemIdx: number, dw: number, dh: number): GroupConfig[] {
-    const it = this.groups[groupIdx]?.items[itemIdx];
-    if (!it) return this.groups;
+  resizeItem(groupIdx: number, itemIdx: number, dw: number, dh: number, bounds?: SizeBounds): void {
+    const list = this.listFor(groupIdx);
+    const it = list?.[itemIdx];
+    if (!it) return;
+    const minW = bounds?.minW ?? 1;
+    const maxW = bounds?.maxW ?? 24;
+    const minH = bounds?.minH ?? 1;
+    const maxH = bounds?.maxH ?? 12;
     this.snapshot();
-    it.w = clampSpan((it.w || 3) + dw, 3);
-    it.h = clampSpan((it.h || 1) + dh, 1, 6);
-    return this.groups;
+    it.w = Math.max(minW, Math.min(maxW, (it.w || 3) + dw));
+    it.h = Math.max(minH, Math.min(maxH, (it.h || 1) + dh));
   }
 
-  addItem(groupIdx: number, item: ItemConfig): GroupConfig[] {
-    if (!this.groups[groupIdx]) {
-      this.snapshot();
-      this.groups.push({ name: "Services", w: 12, h: 1, items: [item] });
-      return this.groups;
+  setItemSize(groupIdx: number, itemIdx: number, w: number, h: number, bounds?: SizeBounds, recordUndo = true): void {
+    const list = this.listFor(groupIdx);
+    const it = list?.[itemIdx];
+    if (!it) return;
+    const minW = bounds?.minW ?? 1;
+    const maxW = bounds?.maxW ?? 24;
+    const minH = bounds?.minH ?? 1;
+    const maxH = bounds?.maxH ?? 12;
+    const nextW = Math.max(minW, Math.min(maxW, Math.round(w)));
+    const nextH = Math.max(minH, Math.min(maxH, Math.round(h)));
+    if ((it.w || 3) === nextW && (it.h || 1) === nextH) return;
+    if (recordUndo) this.snapshot();
+    it.w = nextW;
+    it.h = nextH;
+  }
+
+  togglePinItem(groupIdx: number, itemIdx: number, defaultX = 0, defaultY = 0): void {
+    const list = this.listFor(groupIdx);
+    const it = list?.[itemIdx];
+    if (!it) return;
+    this.snapshot();
+    if (it.x !== undefined && it.x !== null && it.y !== undefined && it.y !== null) {
+      delete it.x;
+      delete it.y;
+    } else {
+      it.x = Math.max(0, defaultX);
+      it.y = Math.max(0, defaultY);
     }
-    this.snapshot();
-    this.groups[groupIdx].items.push(item);
-    return this.groups;
   }
 
-  updateItem(fromGroup: number, fromIdx: number, toGroup: number, item: ItemConfig): GroupConfig[] {
-    if (!this.groups[fromGroup]?.items[fromIdx]) return this.groups;
+  setItemCoords(groupIdx: number, itemIdx: number, x: number, y: number): void {
+    const list = this.listFor(groupIdx);
+    const it = list?.[itemIdx];
+    if (!it) return;
+    this.snapshot();
+    it.x = Math.max(0, Math.round(x));
+    it.y = Math.max(0, Math.round(y));
+  }
+
+  addItem(groupIdx: number, item: ItemConfig): void {
+    this.snapshot();
+    if (groupIdx === -1) {
+      this.items.push(item);
+      return;
+    }
+    if (!this.groups[groupIdx]) {
+      this.groups.push({ name: "Services", w: 12, h: 0, items: [item] });
+      return;
+    }
+    this.groups[groupIdx].items.push(item);
+  }
+
+  updateItem(fromGroup: number, fromIdx: number, toGroup: number, item: ItemConfig): void {
+    const src = this.listFor(fromGroup);
+    if (!src?.[fromIdx]) return;
     this.snapshot();
     if (fromGroup === toGroup) {
-      this.groups[fromGroup].items[fromIdx] = item;
-      return this.groups;
+      src[fromIdx] = item;
+      return;
     }
-    this.groups[fromGroup].items.splice(fromIdx, 1);
-    if (!this.groups[toGroup]) {
-      this.groups.push({ name: "Services", w: 12, h: 1, items: [item] });
+    src.splice(fromIdx, 1);
+    const dst = this.listFor(toGroup);
+    if (dst) {
+      dst.push(item);
     } else {
-      this.groups[toGroup].items.push(item);
+      this.groups.push({ name: "Services", w: 12, h: 0, items: [item] });
     }
-    return this.groups;
   }
 
-  removeItem(groupIdx: number, itemIdx: number): GroupConfig[] {
-    if (!this.groups[groupIdx]?.items[itemIdx]) return this.groups;
+  removeItem(groupIdx: number, itemIdx: number): void {
+    const list = this.listFor(groupIdx);
+    if (!list?.[itemIdx]) return;
     this.snapshot();
-    this.groups[groupIdx].items.splice(itemIdx, 1);
-    return this.groups;
+    list.splice(itemIdx, 1);
   }
 
-  addGroup(name: string): GroupConfig[] {
+  addGroup(name: string, boardCols = 12): void {
     this.snapshot();
-    this.groups.push({ name: name.trim() || "New Group", w: 12, h: 1, items: [] });
-    return this.groups;
+    // h: 0 means auto-size to fit widgets inside cleanly
+    this.groups.push({ name: name.trim() || "New Group", w: boardCols, h: 0, items: [] });
   }
 
-  moveGroup(fromIdx: number, toIdx: number, recordUndo = true): GroupConfig[] {
+  moveGroup(fromIdx: number, toIdx: number, recordUndo = true): void {
     if (fromIdx < 0 || fromIdx >= this.groups.length || toIdx < 0 || toIdx >= this.groups.length || fromIdx === toIdx) {
-      return this.groups;
+      return;
     }
     if (recordUndo) this.snapshot();
     const [moved] = this.groups.splice(fromIdx, 1);
     this.groups.splice(toIdx, 0, moved);
-    return this.groups;
   }
 
-  resizeGroup(groupIdx: number, w: number, h: number): GroupConfig[] {
+  resizeGroup(groupIdx: number, w: number, h: number): void {
     const g = this.groups[groupIdx];
-    if (!g) return this.groups;
+    if (!g) return;
     this.snapshot();
-    g.w = clampSpan(w, 12, 12);
-    g.h = clampSpan(h, 1, 6);
+    g.w = clampSpan(w, 12, 24);
+    g.h = h <= 0 ? 0 : clampSpan(h, 0, 12);
     g.cols = g.w;
-    return this.groups;
   }
 
-  removeGroup(groupIdx: number): GroupConfig[] {
-    if (!this.groups[groupIdx]) return this.groups;
+  removeGroup(groupIdx: number): void {
+    if (!this.groups[groupIdx]) return;
     this.snapshot();
     this.groups.splice(groupIdx, 1);
-    return this.groups;
   }
 }

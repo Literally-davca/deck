@@ -316,9 +316,29 @@ func (m *Manager) UpdatePinnedLinks(baseRev string, links []PinnedLinkConfig) (*
 	})
 }
 
+// BoardMetaUpdate defines editable board-level dimensions, visibility, and metadata.
+type BoardMetaUpdate struct {
+	Title       string
+	Cols        int
+	MaxWidth    string
+	RowHeightPx int
+	Rows        int
+	Kiosk       bool
+	ViewAccess  []string
+}
+
 // CreateBoard adds a new named board to deck.yaml via AST, safely migrating single-board top-level
-// groups into boards.main when transitioning to multi-board mode.
+// groups/items into boards.main when transitioning to multi-board mode.
 func (m *Manager) CreateBoard(baseRev, slug, title string, kiosk bool, viewAccess []string) (*Snapshot, error) {
+	return m.CreateBoardWithMeta(baseRev, slug, BoardMetaUpdate{
+		Title:      title,
+		Kiosk:      kiosk,
+		ViewAccess: viewAccess,
+	})
+}
+
+// CreateBoardWithMeta adds a new named board with optional grid dimensions via AST.
+func (m *Manager) CreateBoardWithMeta(baseRev, slug string, meta BoardMetaUpdate) (*Snapshot, error) {
 	slug = strings.TrimSpace(strings.ToLower(slug))
 	if !validSlugRe.MatchString(slug) {
 		return nil, fmt.Errorf("invalid board slug %q (must match ^[a-z0-9-]+$)", slug)
@@ -330,16 +350,25 @@ func (m *Manager) CreateBoard(baseRev, slug, title string, kiosk bool, viewAcces
 	if _, exists := snap.Config.Boards[slug]; exists {
 		return nil, fmt.Errorf("board %q already exists", slug)
 	}
-	if strings.TrimSpace(title) == "" {
+	title := strings.TrimSpace(meta.Title)
+	if title == "" {
 		title = slug
 	}
 
 	return m.mutateFile(m.MainPath(), baseRev, func(root *yaml.Node) error {
 		boardsNode := ensureMapValue(root, "boards")
-		// Migrate legacy single-board top-level groups into boards.main so no tiles are lost.
+		// Migrate legacy single-board top-level groups/items into boards.main so no tiles are lost.
 		if len(snap.Config.Boards) == 0 {
-			if legacyGroups := findMapValue(root, "groups"); legacyGroups != nil {
-				mainSpec := &BoardSpec{Title: fallbackStr(snap.Config.Title, "Main")}
+			legacyGroups := findMapValue(root, "groups")
+			legacyItems := findMapValue(root, "items")
+			if legacyGroups != nil || legacyItems != nil {
+				mainSpec := &BoardSpec{
+					Title:       fallbackStr(snap.Config.Title, "Main"),
+					Cols:        snap.Config.Cols,
+					MaxWidth:    snap.Config.MaxWidth,
+					RowHeightPx: snap.Config.RowHeightPx,
+					Rows:        snap.Config.Rows,
+				}
 				mb, err := yaml.Marshal(mainSpec)
 				if err != nil {
 					return err
@@ -348,9 +377,15 @@ func (m *Manager) CreateBoard(baseRev, slug, title string, kiosk bool, viewAcces
 				if err := yaml.Unmarshal(mb, &mDoc); err != nil || len(mDoc.Content) == 0 {
 					return err
 				}
-				setMapValue(mDoc.Content[0], "groups", legacyGroups)
+				if legacyItems != nil {
+					setMapValue(mDoc.Content[0], "items", legacyItems)
+					deleteMapKey(root, "items")
+				}
+				if legacyGroups != nil {
+					setMapValue(mDoc.Content[0], "groups", legacyGroups)
+					deleteMapKey(root, "groups")
+				}
 				setMapValue(boardsNode, "main", mDoc.Content[0])
-				deleteMapKey(root, "groups")
 				if slug == "main" {
 					return fmt.Errorf("board %q already exists", slug)
 				}
@@ -358,10 +393,14 @@ func (m *Manager) CreateBoard(baseRev, slug, title string, kiosk bool, viewAcces
 		}
 
 		newSpec := BoardSpec{
-			Title: title,
-			Kiosk: kiosk,
+			Title:       title,
+			Kiosk:       meta.Kiosk,
+			Cols:        meta.Cols,
+			MaxWidth:    meta.MaxWidth,
+			RowHeightPx: meta.RowHeightPx,
+			Rows:        meta.Rows,
 			Access: BoardAccess{
-				View: viewAccess,
+				View: meta.ViewAccess,
 			},
 			Groups: []GroupConfig{{Name: "Services", Items: []ItemConfig{}}},
 		}
@@ -374,6 +413,76 @@ func (m *Manager) CreateBoard(baseRev, slug, title string, kiosk bool, viewAcces
 			return err
 		}
 		setMapValue(boardsNode, slug, nDoc.Content[0])
+		return nil
+	})
+}
+
+// UpdateBoardMeta updates board dimensions, title, kiosk flag, and access without altering groups/items.
+func (m *Manager) UpdateBoardMeta(baseRev, boardSlug string, meta BoardMetaUpdate) (*Snapshot, error) {
+	snap := m.Snapshot()
+	if snap == nil || snap.Config == nil {
+		return nil, ErrUninitialized
+	}
+	targetFile := m.MainPath()
+	isIncludeBoard := false
+	if rel, ok := snap.BoardFiles[boardSlug]; ok && rel != "" {
+		targetFile = filepath.Join(m.dataDir, rel)
+		isIncludeBoard = true
+	}
+
+	setOptionalInt := func(mapping *yaml.Node, key string, val int) {
+		if val <= 0 {
+			deleteMapKey(mapping, key)
+			return
+		}
+		setMapValue(mapping, key, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: fmt.Sprintf("%d", val)})
+	}
+	setOptionalStr := func(mapping *yaml.Node, key, val string) {
+		v := strings.TrimSpace(val)
+		if v == "" {
+			deleteMapKey(mapping, key)
+			return
+		}
+		setMapValue(mapping, key, &yaml.Node{Kind: yaml.ScalarNode, Value: v})
+	}
+
+	return m.mutateFile(targetFile, baseRev, func(root *yaml.Node) error {
+		var targetNode *yaml.Node
+		if isIncludeBoard || len(snap.Config.Boards) == 0 {
+			if isIncludeBoard {
+				targetNode = root
+			} else {
+				targetNode = root
+			}
+		} else {
+			boardsNode := ensureMapValue(root, "boards")
+			targetNode = ensureMapValue(boardsNode, boardSlug)
+		}
+		if strings.TrimSpace(meta.Title) != "" {
+			setOptionalStr(targetNode, "title", meta.Title)
+		}
+		setOptionalInt(targetNode, "cols", meta.Cols)
+		setOptionalStr(targetNode, "max_width", meta.MaxWidth)
+		setOptionalInt(targetNode, "row_height_px", meta.RowHeightPx)
+		setOptionalInt(targetNode, "rows", meta.Rows)
+
+		if isIncludeBoard || len(snap.Config.Boards) > 0 {
+			if meta.Kiosk {
+				setMapValue(targetNode, "kiosk", &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"})
+			} else {
+				deleteMapKey(targetNode, "kiosk")
+			}
+			if len(meta.ViewAccess) > 0 {
+				ab, err := yaml.Marshal(meta.ViewAccess)
+				if err == nil {
+					var aDoc yaml.Node
+					if yaml.Unmarshal(ab, &aDoc) == nil && len(aDoc.Content) > 0 {
+						accNode := ensureMapValue(targetNode, "access")
+						setMapValue(accNode, "view", aDoc.Content[0])
+					}
+				}
+			}
+		}
 		return nil
 	})
 }
@@ -415,6 +524,23 @@ func (m *Manager) ApplyBoardGroupsWithClears(boardSlug, baseRev string, groups [
 	if snap == nil || snap.Config == nil {
 		return nil, ErrUninitialized
 	}
+	var existingItems []ItemConfig
+	for _, b := range snap.Config.EffectiveBoards() {
+		if b.Slug == boardSlug {
+			existingItems = b.Items
+			break
+		}
+	}
+	return m.ApplyBoardLayoutWithClears(boardSlug, baseRev, existingItems, groups, clearedSecrets)
+}
+
+// ApplyBoardLayoutWithClears updates both standalone items and groups on a board while preserving
+// AST comments and secret placeholders across both standalone items and group items.
+func (m *Manager) ApplyBoardLayoutWithClears(boardSlug, baseRev string, items []ItemConfig, groups []GroupConfig, clearedSecrets map[string]map[string]bool) (*Snapshot, error) {
+	snap := m.Snapshot()
+	if snap == nil || snap.Config == nil {
+		return nil, ErrUninitialized
+	}
 	targetFile := m.MainPath()
 	isIncludeBoard := false
 	if rel, ok := snap.BoardFiles[boardSlug]; ok && rel != "" {
@@ -433,38 +559,46 @@ func (m *Manager) ApplyBoardGroupsWithClears(boardSlug, baseRev string, groups [
 		}
 		newGroupsNode := gDoc.Content[0]
 
-		if isIncludeBoard || (len(snap.Config.Boards) > 0 && boardSlug != "main") {
-			if isIncludeBoard {
-				// Preserve existing AST comments on matching items if present.
-				if old := findMapValue(root, "groups"); old != nil {
-					preserveGroupItemMetadata(old, newGroupsNode, clearedSecrets)
+		var newItemsNode *yaml.Node
+		if len(items) > 0 {
+			iBytes, err := yaml.Marshal(items)
+			if err != nil {
+				return err
+			}
+			var iDoc yaml.Node
+			if err := yaml.Unmarshal(iBytes, &iDoc); err != nil || len(iDoc.Content) == 0 {
+				return err
+			}
+			newItemsNode = iDoc.Content[0]
+		}
+
+		applyOnNode := func(container *yaml.Node) {
+			oldGroups := findMapValue(container, "groups")
+			oldStandalone := findMapValue(container, "items")
+			if oldGroups != nil {
+				preserveGroupItemMetadata(oldGroups, newGroupsNode, clearedSecrets)
+			}
+			setMapValue(container, "groups", newGroupsNode)
+			if newItemsNode != nil {
+				if oldStandalone != nil {
+					preserveItemSliceMetadata(oldStandalone, newItemsNode, clearedSecrets)
+				} else if oldGroups != nil {
+					// Preserve secret refs when a user moves a tile out of a group onto the standalone canvas!
+					preserveItemSliceMetadata(flattenGroupItems(oldGroups), newItemsNode, clearedSecrets)
 				}
-				setMapValue(root, "groups", newGroupsNode)
-				return nil
+				setMapValue(container, "items", newItemsNode)
+			} else {
+				deleteMapKey(container, "items")
 			}
-			boards := ensureMapValue(root, "boards")
-			bNode := ensureMapValue(boards, boardSlug)
-			if old := findMapValue(bNode, "groups"); old != nil {
-				preserveGroupItemMetadata(old, newGroupsNode, clearedSecrets)
-			}
-			setMapValue(bNode, "groups", newGroupsNode)
-			return nil
 		}
 
-		if len(snap.Config.Boards) > 0 {
-			boards := ensureMapValue(root, "boards")
-			bNode := ensureMapValue(boards, boardSlug)
-			if old := findMapValue(bNode, "groups"); old != nil {
-				preserveGroupItemMetadata(old, newGroupsNode, clearedSecrets)
-			}
-			setMapValue(bNode, "groups", newGroupsNode)
+		if isIncludeBoard || len(snap.Config.Boards) == 0 {
+			applyOnNode(root)
 			return nil
 		}
-
-		if old := findMapValue(root, "groups"); old != nil {
-			preserveGroupItemMetadata(old, newGroupsNode, clearedSecrets)
-		}
-		setMapValue(root, "groups", newGroupsNode)
+		boards := ensureMapValue(root, "boards")
+		bNode := ensureMapValue(boards, boardSlug)
+		applyOnNode(bNode)
 		return nil
 	})
 }
@@ -609,7 +743,7 @@ func (m *Manager) mutateFile(targetFile, baseRev string, fn func(root *yaml.Node
 // preserveGroupItemMetadata carries over AST comments and raw secret placeholder scalars
 // (e.g. ${ENV_VAR}, ${secret:key}) when groups/items are re-ordered or resized from the UI.
 func preserveGroupItemMetadata(oldGroups, newGroups *yaml.Node, cleared map[string]map[string]bool) {
-	if oldGroups.Kind != yaml.SequenceNode || newGroups.Kind != yaml.SequenceNode {
+	if oldGroups == nil || newGroups == nil || oldGroups.Kind != yaml.SequenceNode || newGroups.Kind != yaml.SequenceNode {
 		return
 	}
 	oldByKey := map[string]*yaml.Node{}
@@ -630,32 +764,78 @@ func preserveGroupItemMetadata(oldGroups, newGroups *yaml.Node, cleared map[stri
 			continue
 		}
 		for _, it := range items.Content {
-			k := itemASTKey(it)
-			oldIt := oldByKey[k]
-			if oldIt == nil {
-				continue
+			preserveItemNode(oldByKey, it, cleared)
+		}
+	}
+}
+
+func preserveItemSliceMetadata(oldItems, newItems *yaml.Node, cleared map[string]map[string]bool) {
+	if oldItems == nil || newItems == nil || oldItems.Kind != yaml.SequenceNode || newItems.Kind != yaml.SequenceNode {
+		return
+	}
+	oldByKey := map[string]*yaml.Node{}
+	for _, it := range oldItems.Content {
+		if k := itemASTKey(it); k != "" {
+			oldByKey[k] = it
+		}
+	}
+	for _, it := range newItems.Content {
+		preserveItemNode(oldByKey, it, cleared)
+	}
+}
+
+func flattenGroupItems(groups *yaml.Node) *yaml.Node {
+	seq := &yaml.Node{Kind: yaml.SequenceNode}
+	if groups == nil || groups.Kind != yaml.SequenceNode {
+		return seq
+	}
+	for _, gn := range groups.Content {
+		items := findMapValue(gn, "items")
+		if items != nil && items.Kind == yaml.SequenceNode {
+			seq.Content = append(seq.Content, items.Content...)
+		}
+	}
+	return seq
+}
+
+func preserveItemNode(oldByKey map[string]*yaml.Node, it *yaml.Node, cleared map[string]map[string]bool) {
+	oldIt := oldByKey[itemASTKey(it)]
+	if oldIt == nil {
+		return
+	}
+	if it.HeadComment == "" {
+		it.HeadComment = oldIt.HeadComment
+	}
+	if it.LineComment == "" {
+		it.LineComment = oldIt.LineComment
+	}
+	idNode := findMapValue(it, "id")
+	itemClearKey := ""
+	if idNode != nil {
+		itemClearKey = idNode.Value
+	}
+	if oldW := findMapValue(oldIt, "widget"); oldW != nil {
+		if newW := findMapValue(it, "widget"); newW != nil {
+			for _, secretField := range []string{"api_key", "username", "password", "token", "headers"} {
+				if cleared != nil && itemClearKey != "" && cleared[itemClearKey][secretField] {
+					continue
+				}
+				if ov := findMapValue(oldW, secretField); ov != nil && findMapValue(newW, secretField) == nil {
+					setMapValue(newW, secretField, ov)
+				}
 			}
-			if it.HeadComment == "" {
-				it.HeadComment = oldIt.HeadComment
-			}
-			if it.LineComment == "" {
-				it.LineComment = oldIt.LineComment
-			}
-			// Preserve secret/env placeholder widget fields that clean/UI payloads intentionally omitted,
-			// unless the caller explicitly cleared that field for this item.
-			idNode := findMapValue(it, "id")
-			itemClearKey := ""
-			if idNode != nil {
-				itemClearKey = idNode.Value
-			}
-			if oldW := findMapValue(oldIt, "widget"); oldW != nil {
-				if newW := findMapValue(it, "widget"); newW != nil {
-					for _, secretField := range []string{"api_key", "username", "password", "token", "headers"} {
-						if cleared != nil && itemClearKey != "" && cleared[itemClearKey][secretField] {
-							continue
-						}
-						if ov := findMapValue(oldW, secretField); ov != nil && findMapValue(newW, secretField) == nil {
-							setMapValue(newW, secretField, ov)
+			// Preserve nested tab widget secrets on `type: tabs`.
+			if oldTabs := findMapValue(oldW, "tabs"); oldTabs != nil && oldTabs.Kind == yaml.SequenceNode {
+				if newTabs := findMapValue(newW, "tabs"); newTabs != nil && newTabs.Kind == yaml.SequenceNode {
+					for i := 0; i < len(newTabs.Content) && i < len(oldTabs.Content); i++ {
+						otw := findMapValue(oldTabs.Content[i], "widget")
+						ntw := findMapValue(newTabs.Content[i], "widget")
+						if otw != nil && ntw != nil {
+							for _, sf := range []string{"api_key", "username", "password", "token", "headers"} {
+								if ov := findMapValue(otw, sf); ov != nil && findMapValue(ntw, sf) == nil {
+									setMapValue(ntw, sf, ov)
+								}
+							}
 						}
 					}
 				}

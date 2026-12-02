@@ -154,3 +154,93 @@ func TestSingleToMultiBoardMigrationAnd2DGroupValidation(t *testing.T) {
 		t.Fatalf("ListSecretKeys got %v err=%v", keys, err)
 	}
 }
+
+func TestBoardMetaStandaloneItemsAndTabsAST(t *testing.T) {
+	dir := t.TempDir()
+	initial := "version: 1\nboards:\n  main:\n    title: Main\n    access:\n      view: [public]\n    groups:\n      - name: Apps\n        items: []\n"
+	if err := os.WriteFile(filepath.Join(dir, "deck.yaml"), []byte(initial), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(dir)
+	snap, err := mgr.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	// Create board with custom canvas metadata.
+	snap, err = mgr.CreateBoardWithMeta(snap.Revision, "studio", BoardMetaUpdate{
+		Title:       "Studio Grid",
+		Cols:        16,
+		MaxWidth:    "1440px",
+		RowHeightPx: 110,
+		ViewAccess:  []string{"public"},
+	})
+	if err != nil {
+		t.Fatalf("CreateBoardWithMeta: %v", err)
+	}
+	b := snap.Config.Boards["studio"]
+	if b == nil || b.Cols != 16 || b.MaxWidth != "1440px" || b.RowHeightPx != 110 {
+		t.Fatalf("unexpected board metadata: %+v", b)
+	}
+
+	// Update metadata via UpdateBoardMeta.
+	snap, err = mgr.UpdateBoardMeta(snap.Revision, "studio", BoardMetaUpdate{
+		Title:       "Studio Pro",
+		Cols:        24,
+		MaxWidth:    "full",
+		RowHeightPx: 96,
+		ViewAccess:  []string{"public"},
+	})
+	if err != nil {
+		t.Fatalf("UpdateBoardMeta: %v", err)
+	}
+	if snap.Config.Boards["studio"].Cols != 24 || snap.Config.Boards["studio"].MaxWidth != "full" {
+		t.Fatalf("UpdateBoardMeta did not persist cols/max_width: %+v", snap.Config.Boards["studio"])
+	}
+
+	// Save standalone ungrouped item + stacked tabs widget with secret ref, then verify secret cleaning.
+	px, py := 2, 1
+	standalone := []ItemConfig{
+		{
+			ID:           "stack1",
+			Name:         "Cluster Stack",
+			Container:    "beszel-hub",
+			HideOnMobile: true,
+			MinW:         3,
+			MaxW:         12,
+			W:            6,
+			H:            2,
+			X:            &px,
+			Y:            &py,
+			Widget: &WidgetConfig{
+				Type: "tabs",
+				Tabs: []TabWidgetConfig{
+					{Label: "Stats", Widget: WidgetConfig{Type: "server-stats"}},
+					{Label: "Proxmox", Widget: WidgetConfig{Type: "proxmox", URL: "https://pve.lan:8006", Token: "${secret:pve_tok}"}},
+				},
+			},
+		},
+	}
+	snap, err = mgr.ApplyBoardLayoutWithClears("studio", snap.Revision, standalone, []GroupConfig{{Name: "Empty"}}, nil)
+	if err != nil {
+		t.Fatalf("ApplyBoardLayoutWithClears: %v", err)
+	}
+	loaded := snap.Config.Boards["studio"]
+	if len(loaded.Items) != 1 || loaded.Items[0].X == nil || *loaded.Items[0].X != 2 || !loaded.Items[0].HideOnMobile {
+		t.Fatalf("expected persisted standalone pinned item, got %+v", loaded.Items)
+	}
+	cleaned := CleanConfigForClient(snap.Config)
+	ct := cleaned.Boards["studio"].Items[0].Widget
+	if ct == nil || len(ct.Tabs) != 2 || ct.Tabs[1].Widget.Token != "" || !ct.Tabs[1].Widget.HasSecrets {
+		t.Fatalf("expected nested tab secret stripped cleanly, got %+v", ct)
+	}
+
+	// Clearing standalone items removes `items:` cleanly.
+	snap, err = mgr.ApplyBoardLayoutWithClears("studio", snap.Revision, nil, []GroupConfig{{Name: "Empty"}}, nil)
+	if err != nil {
+		t.Fatalf("clear standalone items: %v", err)
+	}
+	if len(snap.Config.Boards["studio"].Items) != 0 {
+		t.Fatalf("expected empty standalone items after clear, got %+v", snap.Config.Boards["studio"].Items)
+	}
+}

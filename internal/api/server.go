@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -82,8 +83,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/boards", s.handleListBoards)
 	mux.HandleFunc("POST /api/boards", s.requireEditor(s.withCSRF(s.handleCreateBoard)))
 	mux.HandleFunc("GET /api/boards/{slug}", s.handleGetBoard)
+	mux.HandleFunc("PUT /api/boards/{slug}", s.withCSRF(s.handleUpdateBoardSettings))
 	mux.HandleFunc("DELETE /api/boards/{slug}", s.requireAdmin(s.withCSRF(s.handleDeleteBoard)))
 	mux.HandleFunc("PUT /api/boards/{slug}/layout", s.withCSRF(s.handleUpdateBoardLayout))
+	mux.HandleFunc("GET /api/boards/{slug}/containers", s.handleGetBoardContainers)
 	mux.HandleFunc("GET /api/boards/{slug}/yaml", s.handleGetBoardYAML)
 	mux.HandleFunc("PUT /api/boards/{slug}/yaml", s.withCSRF(s.handlePutBoardYAML))
 	mux.HandleFunc("POST /api/boards/{slug}/undo", s.withCSRF(s.handleBoardUndo))
@@ -557,6 +560,11 @@ func (s *Server) handleGetBoard(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"slug":              cleanBoard.Slug,
 		"title":             cleanBoard.Title,
+		"cols":              cleanBoard.Cols,
+		"max_width":         cleanBoard.MaxWidth,
+		"row_height_px":     cleanBoard.RowHeightPx,
+		"rows":              cleanBoard.Rows,
+		"items":             cleanBoard.Items,
 		"groups":            groups,
 		"can_edit":          auth.CanEditBoard(act, clean, b),
 		"kiosk":             cleanBoard.Kiosk || act.KioskBoard != "" || r.URL.Query().Get("kiosk") == "1",
@@ -565,6 +573,11 @@ func (s *Server) handleGetBoard(w http.ResponseWriter, r *http.Request) {
 		"source_file":       cleanBoard.SourceFile,
 		"discovery_warning": discWarn,
 	})
+}
+
+type layoutTabInput struct {
+	Label  string            `json:"label"`
+	Widget layoutWidgetInput `json:"widget"`
 }
 
 type layoutWidgetInput struct {
@@ -586,25 +599,31 @@ type layoutWidgetInput struct {
 	ConfirmText  string                   `json:"confirm_text"`
 	ClearSecrets []string                 `json:"clear_secrets"`
 	Fields       []config.WidgetFieldSpec `json:"fields"`
+	Tabs         []layoutTabInput         `json:"tabs"`
 	Options      map[string]any           `json:"options"`
 }
 
 type layoutItemInput struct {
-	ID          string             `json:"id"`
-	Name        string             `json:"name"`
-	Href        string             `json:"href"`
-	Icon        string             `json:"icon"`
-	IconColor   string             `json:"icon_color"`
-	Style       string             `json:"style"`
-	Color       string             `json:"color"`
-	Description string             `json:"description"`
-	Container   string             `json:"container"`
-	Ping        string             `json:"ping"`
-	W           int                `json:"w"`
-	H           int                `json:"h"`
-	X           *int               `json:"x"`
-	Y           *int               `json:"y"`
-	Widget      *layoutWidgetInput `json:"widget"`
+	ID           string             `json:"id"`
+	Name         string             `json:"name"`
+	Href         string             `json:"href"`
+	Icon         string             `json:"icon"`
+	IconColor    string             `json:"icon_color"`
+	Style        string             `json:"style"`
+	Color        string             `json:"color"`
+	Description  string             `json:"description"`
+	Container    string             `json:"container"`
+	Ping         string             `json:"ping"`
+	HideOnMobile bool               `json:"hide_on_mobile"`
+	W            int                `json:"w"`
+	H            int                `json:"h"`
+	MinW         int                `json:"min_w"`
+	MaxW         int                `json:"max_w"`
+	MinH         int                `json:"min_h"`
+	MaxH         int                `json:"max_h"`
+	X            *int               `json:"x"`
+	Y            *int               `json:"y"`
+	Widget       *layoutWidgetInput `json:"widget"`
 }
 
 type layoutGroupInput struct {
@@ -617,10 +636,108 @@ type layoutGroupInput struct {
 	Items     []layoutItemInput `json:"items"`
 }
 
-func convertLayoutGroups(in []layoutGroupInput) ([]config.GroupConfig, map[string]map[string]bool, error) {
-	out := make([]config.GroupConfig, len(in))
+func convertWidgetInput(w *layoutWidgetInput, itemName string, validateSecretRefs bool) (*config.WidgetConfig, error) {
+	if validateSecretRefs {
+		for _, pair := range []struct {
+			field string
+			val   string
+		}{
+			{"api_key", w.APIKey},
+			{"username", w.Username},
+			{"password", w.Password},
+			{"token", w.Token},
+		} {
+			if strings.TrimSpace(pair.val) != "" && !config.IsValidSecretRef(pair.val) {
+				return nil, fmt.Errorf("%s on %q must use ${secret:key} or ${ENV_VAR} reference (never store plaintext credentials in deck.yaml)", pair.field, itemName)
+			}
+		}
+	}
+	var tabs []config.TabWidgetConfig
+	if len(w.Tabs) > 0 {
+		tabs = make([]config.TabWidgetConfig, len(w.Tabs))
+		for ti, tb := range w.Tabs {
+			tw, err := convertWidgetInput(&tb.Widget, fmt.Sprintf("%s/%s", itemName, tb.Label), validateSecretRefs)
+			if err != nil {
+				return nil, err
+			}
+			tabs[ti] = config.TabWidgetConfig{Label: tb.Label, Widget: *tw}
+		}
+	}
+	return &config.WidgetConfig{
+		Type:         w.Type,
+		URL:          w.URL,
+		Socket:       w.Socket,
+		APIKey:       strings.TrimSpace(w.APIKey),
+		Username:     strings.TrimSpace(w.Username),
+		Password:     strings.TrimSpace(w.Password),
+		Token:        strings.TrimSpace(w.Token),
+		Method:       w.Method,
+		Refresh:      w.Refresh,
+		Cadence:      w.Cadence,
+		Source:       w.Source,
+		Subreddits:   w.Subreddits,
+		AllowNSFW:    w.AllowNSFW,
+		AllowViewers: w.AllowViewers,
+		Confirm:      w.Confirm,
+		ConfirmText:  w.ConfirmText,
+		Fields:       w.Fields,
+		Tabs:         tabs,
+		Options:      w.Options,
+	}, nil
+}
+
+func convertLayoutItem(it layoutItemInput, cleared map[string]map[string]bool, validateSecretRefs bool) (config.ItemConfig, error) {
+	ic := config.ItemConfig{
+		ID:           it.ID,
+		Name:         it.Name,
+		Href:         it.Href,
+		Icon:         it.Icon,
+		IconColor:    it.IconColor,
+		Style:        it.Style,
+		Color:        it.Color,
+		Description:  it.Description,
+		Container:    it.Container,
+		Ping:         it.Ping,
+		HideOnMobile: it.HideOnMobile,
+		W:            it.W,
+		H:            it.H,
+		MinW:         it.MinW,
+		MaxW:         it.MaxW,
+		MinH:         it.MinH,
+		MaxH:         it.MaxH,
+		X:            it.X,
+		Y:            it.Y,
+	}
+	if it.Widget != nil {
+		if cleared != nil && len(it.Widget.ClearSecrets) > 0 && it.ID != "" {
+			if cleared[it.ID] == nil {
+				cleared[it.ID] = map[string]bool{}
+			}
+			for _, cf := range it.Widget.ClearSecrets {
+				cleared[it.ID][cf] = true
+			}
+		}
+		wc, err := convertWidgetInput(it.Widget, it.Name, validateSecretRefs)
+		if err != nil {
+			return ic, err
+		}
+		ic.Widget = wc
+	}
+	return ic, nil
+}
+
+func convertLayoutPayload(inItems []layoutItemInput, inGroups []layoutGroupInput) ([]config.ItemConfig, []config.GroupConfig, map[string]map[string]bool, error) {
 	cleared := map[string]map[string]bool{}
-	for gi, g := range in {
+	items := make([]config.ItemConfig, len(inItems))
+	for i, it := range inItems {
+		ic, err := convertLayoutItem(it, cleared, true)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		items[i] = ic
+	}
+	groups := make([]config.GroupConfig, len(inGroups))
+	for gi, g := range inGroups {
 		gc := config.GroupConfig{
 			ID:        g.ID,
 			Name:      g.Name,
@@ -631,71 +748,15 @@ func convertLayoutGroups(in []layoutGroupInput) ([]config.GroupConfig, map[strin
 			Items:     make([]config.ItemConfig, len(g.Items)),
 		}
 		for ii, it := range g.Items {
-			ic := config.ItemConfig{
-				ID:          it.ID,
-				Name:        it.Name,
-				Href:        it.Href,
-				Icon:        it.Icon,
-				IconColor:   it.IconColor,
-				Style:       it.Style,
-				Color:       it.Color,
-				Description: it.Description,
-				Container:   it.Container,
-				Ping:        it.Ping,
-				W:           it.W,
-				H:           it.H,
-				X:           it.X,
-				Y:           it.Y,
-			}
-			if it.Widget != nil {
-				w := it.Widget
-				for _, pair := range []struct {
-					field string
-					val   string
-				}{
-					{"api_key", w.APIKey},
-					{"username", w.Username},
-					{"password", w.Password},
-					{"token", w.Token},
-				} {
-					if strings.TrimSpace(pair.val) != "" && !config.IsValidSecretRef(pair.val) {
-						return nil, nil, fmt.Errorf("%s on %q must use ${secret:key} or ${ENV_VAR} reference (never store plaintext credentials in deck.yaml)", pair.field, it.Name)
-					}
-				}
-				if len(w.ClearSecrets) > 0 && it.ID != "" {
-					if cleared[it.ID] == nil {
-						cleared[it.ID] = map[string]bool{}
-					}
-					for _, cf := range w.ClearSecrets {
-						cleared[it.ID][cf] = true
-					}
-				}
-				ic.Widget = &config.WidgetConfig{
-					Type:         w.Type,
-					URL:          w.URL,
-					Socket:       w.Socket,
-					APIKey:       strings.TrimSpace(w.APIKey),
-					Username:     strings.TrimSpace(w.Username),
-					Password:     strings.TrimSpace(w.Password),
-					Token:        strings.TrimSpace(w.Token),
-					Method:       w.Method,
-					Refresh:      w.Refresh,
-					Cadence:      w.Cadence,
-					Source:       w.Source,
-					Subreddits:   w.Subreddits,
-					AllowNSFW:    w.AllowNSFW,
-					AllowViewers: w.AllowViewers,
-					Confirm:      w.Confirm,
-					ConfirmText:  w.ConfirmText,
-					Fields:       w.Fields,
-					Options:      w.Options,
-				}
+			ic, err := convertLayoutItem(it, cleared, true)
+			if err != nil {
+				return nil, nil, nil, err
 			}
 			gc.Items[ii] = ic
 		}
-		out[gi] = gc
+		groups[gi] = gc
 	}
-	return out, cleared, nil
+	return items, groups, cleared, nil
 }
 
 func (s *Server) handleUpdateBoardLayout(w http.ResponseWriter, r *http.Request) {
@@ -710,18 +771,19 @@ func (s *Server) handleUpdateBoardLayout(w http.ResponseWriter, r *http.Request)
 	}
 	var req struct {
 		Revision string             `json:"revision"`
+		Items    []layoutItemInput  `json:"items"`
 		Groups   []layoutGroupInput `json:"groups"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid layout JSON")
 		return
 	}
-	groups, cleared, err := convertLayoutGroups(req.Groups)
+	items, groups, cleared, err := convertLayoutPayload(req.Items, req.Groups)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	newSnap, err := s.cfgMgr.ApplyBoardGroupsWithClears(b.Slug, req.Revision, groups, cleared)
+	newSnap, err := s.cfgMgr.ApplyBoardLayoutWithClears(b.Slug, req.Revision, items, groups, cleared)
 	if err != nil {
 		if errors.Is(err, config.ErrRevisionConflict) {
 			writeErr(w, http.StatusConflict, err.Error())
@@ -747,17 +809,29 @@ func (s *Server) handleCreateBoard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Revision   string   `json:"revision"`
-		Slug       string   `json:"slug"`
-		Title      string   `json:"title"`
-		Kiosk      bool     `json:"kiosk"`
-		ViewAccess []string `json:"view_access"`
+		Revision    string   `json:"revision"`
+		Slug        string   `json:"slug"`
+		Title       string   `json:"title"`
+		Cols        int      `json:"cols"`
+		MaxWidth    string   `json:"max_width"`
+		RowHeightPx int      `json:"row_height_px"`
+		Rows        int      `json:"rows"`
+		Kiosk       bool     `json:"kiosk"`
+		ViewAccess  []string `json:"view_access"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid board payload")
 		return
 	}
-	newSnap, err := s.cfgMgr.CreateBoard(req.Revision, req.Slug, req.Title, req.Kiosk, req.ViewAccess)
+	newSnap, err := s.cfgMgr.CreateBoardWithMeta(req.Revision, req.Slug, config.BoardMetaUpdate{
+		Title:       req.Title,
+		Cols:        req.Cols,
+		MaxWidth:    req.MaxWidth,
+		RowHeightPx: req.RowHeightPx,
+		Rows:        req.Rows,
+		Kiosk:       req.Kiosk,
+		ViewAccess:  req.ViewAccess,
+	})
 	if err != nil {
 		if errors.Is(err, config.ErrRevisionConflict) {
 			writeErr(w, http.StatusConflict, err.Error())
@@ -770,6 +844,68 @@ func (s *Server) handleCreateBoard(w http.ResponseWriter, r *http.Request) {
 	s.recordAudit(r, fallback(act.Subject, "editor"), "board.create", slug, req.Title)
 	s.sse.Broadcast("config", newSnap.Revision)
 	writeJSON(w, http.StatusCreated, map[string]any{"slug": slug, "revision": newSnap.Revision})
+}
+
+func (s *Server) handleUpdateBoardSettings(w http.ResponseWriter, r *http.Request) {
+	act, _, b, ok := s.findAuthorizedBoard(r, true)
+	if !ok {
+		if b != nil {
+			writeErr(w, http.StatusForbidden, "Edit access required")
+			return
+		}
+		writeErr(w, http.StatusNotFound, "Board not found")
+		return
+	}
+	var req struct {
+		Revision    string   `json:"revision"`
+		Title       string   `json:"title"`
+		Cols        int      `json:"cols"`
+		MaxWidth    string   `json:"max_width"`
+		RowHeightPx int      `json:"row_height_px"`
+		Rows        int      `json:"rows"`
+		Kiosk       bool     `json:"kiosk"`
+		ViewAccess  []string `json:"view_access"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid board settings payload")
+		return
+	}
+	newSnap, err := s.cfgMgr.UpdateBoardMeta(req.Revision, b.Slug, config.BoardMetaUpdate{
+		Title:       req.Title,
+		Cols:        req.Cols,
+		MaxWidth:    req.MaxWidth,
+		RowHeightPx: req.RowHeightPx,
+		Rows:        req.Rows,
+		Kiosk:       req.Kiosk,
+		ViewAccess:  req.ViewAccess,
+	})
+	if err != nil {
+		if errors.Is(err, config.ErrRevisionConflict) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.recordAudit(r, fallback(act.Subject, "editor"), "board.settings.save", b.Slug, "")
+	s.sse.Broadcast("config", newSnap.Revision)
+	writeJSON(w, http.StatusOK, map[string]any{"revision": newSnap.Revision})
+}
+
+func (s *Server) handleGetBoardContainers(w http.ResponseWriter, r *http.Request) {
+	_, snap, _, ok := s.findAuthorizedBoard(r, false)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "Board not found")
+		return
+	}
+	byName := map[string]discovery.ContainerInfo{}
+	if len(snap.Config.Discovery.Docker) > 0 {
+		list, _ := discovery.CollectContainers(r.Context(), snap.Config, snap.Secrets)
+		for _, c := range list {
+			byName[c.Name] = c
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"containers": byName})
 }
 
 func (s *Server) handleDeleteBoard(w http.ResponseWriter, r *http.Request) {
@@ -941,6 +1077,11 @@ func (s *Server) handleUpdateTheme(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) findItemInBoard(b *config.BoardSpec, id string) *config.ItemConfig {
+	for ii := range b.Items {
+		if b.Items[ii].ID == id {
+			return &b.Items[ii]
+		}
+	}
 	for gi := range b.Groups {
 		for ii := range b.Groups[gi].Items {
 			if b.Groups[gi].Items[ii].ID == id {
@@ -963,6 +1104,12 @@ func (s *Server) handleGetWidget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	force := r.URL.Query().Get("refresh") == "1"
+	if it.Widget != nil && it.Widget.Type == "tabs" {
+		tabIdx, _ := strconv.Atoi(r.URL.Query().Get("tab"))
+		res := s.widgets.EvaluateWidgetTab(r.Context(), snap.Config, snap.Secrets, b, it, tabIdx, force)
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
 	res := s.widgets.EvaluateWidget(r.Context(), snap.Config, snap.Secrets, b, it, force)
 	writeJSON(w, http.StatusOK, res)
 }
@@ -1126,36 +1273,23 @@ func (s *Server) handlePreviewWidget(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "widget payload is required")
 		return
 	}
-	item := config.ItemConfig{
-		ID:          fallback(req.Item.ID, "preview"),
-		Name:        fallback(req.Item.Name, "Preview"),
-		Href:        req.Item.Href,
-		Ping:        req.Item.Ping,
-		Icon:        req.Item.Icon,
-		IconColor:   req.Item.IconColor,
-		Style:       req.Item.Style,
-		Color:       req.Item.Color,
-		Description: req.Item.Description,
-		Widget: &config.WidgetConfig{
-			Type:         req.Item.Widget.Type,
-			URL:          req.Item.Widget.URL,
-			Socket:       req.Item.Widget.Socket,
-			APIKey:       req.Item.Widget.APIKey,
-			Username:     req.Item.Widget.Username,
-			Password:     req.Item.Widget.Password,
-			Token:        req.Item.Widget.Token,
-			Method:       req.Item.Widget.Method,
-			Refresh:      req.Item.Widget.Refresh,
-			Cadence:      req.Item.Widget.Cadence,
-			Source:       req.Item.Widget.Source,
-			Subreddits:   req.Item.Widget.Subreddits,
-			AllowNSFW:    req.Item.Widget.AllowNSFW,
-			AllowViewers: req.Item.Widget.AllowViewers,
-			Confirm:      req.Item.Widget.Confirm,
-			ConfirmText:  req.Item.Widget.ConfirmText,
-			Fields:       req.Item.Widget.Fields,
-			Options:      req.Item.Widget.Options,
-		},
+	item, err := convertLayoutItem(req.Item, nil, false)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	item.ID = fallback(item.ID, "preview")
+	item.Name = fallback(item.Name, "Preview")
+	if item.Widget != nil && item.Widget.Type == "tabs" {
+		sec := &config.Secrets{Keys: map[string]string{}}
+		if snap.Secrets != nil {
+			for k, v := range snap.Secrets.Keys {
+				sec.Keys[k] = v
+			}
+		}
+		res := s.widgets.EvaluateWidgetTab(r.Context(), snap.Config, sec, &config.BoardSpec{Slug: "_preview"}, &item, 0, true)
+		writeJSON(w, http.StatusOK, res)
+		return
 	}
 	sec := &config.Secrets{Keys: map[string]string{}}
 	if snap.Secrets != nil {

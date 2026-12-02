@@ -1,6 +1,13 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import { api, type GroupConfig, type HAEntityOption, type ItemConfig, type WidgetConfig } from "../lib/api";
+  import {
+    api,
+    type GroupConfig,
+    type HAEntityOption,
+    type ItemConfig,
+    type TabWidgetConfig,
+    type WidgetConfig,
+  } from "../lib/api";
   import {
     COLOR_SWATCHES,
     MEME_PRESETS,
@@ -15,6 +22,7 @@
 
   interface Props {
     groups: GroupConfig[];
+    boardCols?: number;
     initialGroupIdx?: number;
     editGroupIdx?: number | null;
     editItemIdx?: number | null;
@@ -26,6 +34,7 @@
 
   let {
     groups,
+    boardCols = 12,
     initialGroupIdx = 0,
     editGroupIdx = null,
     editItemIdx = null,
@@ -55,6 +64,12 @@
   let cardColor = $state(initIt?.color || "");
   let w = $state(initIt?.w || 3);
   let h = $state(initIt?.h || 1);
+  let minW = $state(initIt?.min_w || 0);
+  let maxW = $state(initIt?.max_w || 0);
+  let minH = $state(initIt?.min_h || 0);
+  let maxH = $state(initIt?.max_h || 0);
+  let containerName = $state(initIt?.container || "");
+  let hideOnMobile = $state(Boolean(initIt?.hide_on_mobile));
   let ping = $state(initIt?.ping || "");
 
   // Widget fields
@@ -80,6 +95,22 @@
   let wolMAC = $state(String(initOpts.mac || ""));
   let wolBroadcast = $state(String(initOpts.broadcast || "255.255.255.255"));
   let wolPort = $state(Number(initOpts.port || 9));
+  let wolStatusHost = $state(String(initOpts.status_host || ""));
+  let wolStatusPort = $state(Number(initOpts.status_port || 0));
+
+  let beszelSystem = $state(String(initOpts.system || ""));
+  let proxmoxInsecureTLS = $state(Boolean(initOpts.insecure_tls));
+  let tailscaleTailnet = $state(String(initOpts.tailnet || "-"));
+  let tabsList = $state<TabWidgetConfig[]>(
+    untrack(() =>
+      initIt?.widget?.tabs && initIt.widget.tabs.length > 0
+        ? structuredClone(initIt.widget.tabs)
+        : [
+            { label: "Host", widget: { type: "server-stats" } },
+            { label: "Containers", widget: { type: "docker-containers" } },
+          ]
+    )
+  );
 
   let promQuery = $state(String(initOpts.query || "up"));
   let weatherLoc = $state(String(initOpts.location || "Prague"));
@@ -122,6 +153,7 @@
   const secretTargetField = $derived.by(() => {
     switch (widgetType) {
       case "adguard":
+      case "beszel":
         return "password";
       case "jellyfin":
       case "plex":
@@ -130,6 +162,9 @@
       case "releases":
       case "action":
       case "http-json":
+      case "proxmox":
+      case "tailscale":
+      case "speedtest-tracker":
         return "token";
       default:
         return "api_key";
@@ -137,8 +172,22 @@
   });
 
   const needsSecretUI = $derived(
-    ["pihole", "adguard", "sonarr", "radarr", "jellyfin", "plex", "moorage", "prometheus", "http-json", "releases"].includes(widgetType) ||
-      (widgetType === "action" && actionMode === "webhook")
+    [
+      "pihole",
+      "adguard",
+      "sonarr",
+      "radarr",
+      "jellyfin",
+      "plex",
+      "moorage",
+      "prometheus",
+      "http-json",
+      "releases",
+      "beszel",
+      "proxmox",
+      "tailscale",
+      "speedtest-tracker",
+    ].includes(widgetType) || (widgetType === "action" && actionMode === "webhook")
   );
 
   async function loadSecretsList() {
@@ -175,8 +224,12 @@
     icon = tpl.icon;
     iconColor = tpl.iconColor || "";
     styleMode = tpl.style || "card";
-    w = tpl.w;
+    w = Math.min(boardCols, tpl.w);
     h = tpl.h;
+    minW = tpl.minW || 0;
+    maxW = tpl.maxW || 0;
+    minH = tpl.minH || 0;
+    maxH = tpl.maxH || 0;
     href = tpl.defaultHref || "";
     widgetType = tpl.widgetType;
     widgetURL = tpl.defaultWidgetURL || "";
@@ -197,6 +250,19 @@
       wolMAC = String(opts.mac || "");
       wolBroadcast = String(opts.broadcast || "255.255.255.255");
       wolPort = Number(opts.port || 9);
+      wolStatusHost = String(opts.status_host || "");
+      wolStatusPort = Number(opts.status_port || 0);
+    } else if (tpl.widgetType === "beszel") {
+      beszelSystem = String(opts.system || "");
+    } else if (tpl.widgetType === "proxmox") {
+      proxmoxInsecureTLS = Boolean(opts.insecure_tls);
+    } else if (tpl.widgetType === "tailscale") {
+      tailscaleTailnet = String(opts.tailnet || "-");
+    } else if (tpl.widgetType === "tabs") {
+      tabsList = [
+        { label: "Host", widget: { type: "server-stats" } },
+        { label: "Containers", widget: { type: "docker-containers" } },
+      ];
     } else if (tpl.widgetType === "weather") {
       weatherLoc = String(opts.location || "Prague");
       weatherLat = String(opts.lat || "50.0755");
@@ -251,7 +317,15 @@
           options.mac = wolMAC.trim();
           options.broadcast = wolBroadcast.trim() || "255.255.255.255";
           options.port = wolPort || 9;
+          if (wolStatusHost.trim()) options.status_host = wolStatusHost.trim();
+          if (wolStatusPort > 0) options.status_port = wolStatusPort;
         }
+      } else if (widgetType === "beszel") {
+        if (beszelSystem.trim()) options.system = beszelSystem.trim();
+      } else if (widgetType === "proxmox") {
+        if (proxmoxInsecureTLS) options.insecure_tls = true;
+      } else if (widgetType === "tailscale") {
+        options.tailnet = tailscaleTailnet.trim() || "-";
       } else if (widgetType === "prometheus") {
         options.query = promQuery.trim() || "up";
       } else if (widgetType === "weather") {
@@ -276,6 +350,20 @@
         url: widgetURL.trim() || undefined,
         refresh: widgetRefresh.trim() || undefined,
         ...(widgetType === "action" ? { method: actionMethod } : {}),
+        ...(widgetType === "tabs"
+          ? {
+              tabs: tabsList
+                .filter((t) => t.widget?.type)
+                .map((t) => ({
+                  label: t.label.trim() || t.widget.type,
+                  widget: {
+                    type: t.widget.type,
+                    url: t.widget.url?.trim() || undefined,
+                    options: t.widget.options,
+                  },
+                })),
+            }
+          : {}),
         ...(widgetType === "meme"
           ? {
               source: memeSource,
@@ -306,8 +394,8 @@
         } else if (secretMode === "none" && isEditing) {
           widget.clear_secrets = [secretTargetField, "username", "password", "token", "api_key"];
         }
-        if (widgetType === "adguard" && basicUsername.trim()) {
-          const userK = (newSecretKeyName.trim() || `${slugID}_user`) + "_user";
+        if ((widgetType === "adguard" || widgetType === "beszel") && basicUsername.trim()) {
+          const userK = (newSecretKeyName.trim() || `${slugID}_user`).replace(/[^a-z0-9_]/gi, "_") + "_user";
           widget.username = `\${secret:${userK}}`;
         }
       }
@@ -322,9 +410,17 @@
       icon_color: iconColor.trim() || undefined,
       style: styleMode,
       color: cardColor.trim() || undefined,
+      container: containerName.trim() || undefined,
       ping: ping.trim() || undefined,
+      hide_on_mobile: hideOnMobile || undefined,
+      min_w: minW > 0 ? minW : undefined,
+      max_w: maxW > 0 ? maxW : undefined,
+      min_h: minH > 0 ? minH : undefined,
+      max_h: maxH > 0 ? maxH : undefined,
       w,
       h,
+      x: initIt?.x || undefined,
+      y: initIt?.y || undefined,
       widget,
     };
   }
@@ -334,6 +430,8 @@
     if (["server-stats", "docker-containers", "weather", "calendar", "search", "action"].includes(widgetType)) {
       return true;
     }
+    if (widgetType === "tabs") return tabsList.length > 0;
+    if (widgetType === "tailscale") return secretMode !== "none";
     if (widgetType === "home-assistant") return haEntityID.trim().length > 2;
     if (widgetType === "releases") return releasesRepo.trim().includes("/");
     if (widgetType === "meme") {
@@ -363,6 +461,10 @@
           (draft.widget as unknown as Record<string, string>)[secretTargetField] = "${secret:_preview_key}";
         } else if (secretMode === "existing" && selectedSecretKey) {
           (draft.widget as unknown as Record<string, string>)[secretTargetField] = `\${secret:${selectedSecretKey}}`;
+        }
+        if ((widgetType === "adguard" || widgetType === "beszel") && basicUsername.trim()) {
+          ephemeral._preview_user = basicUsername.trim();
+          draft.widget.username = "${secret:_preview_user}";
         }
       }
       const res = await api<{ data?: Record<string, unknown>; error?: string }>("/api/admin/widgets/preview", {
@@ -395,7 +497,9 @@
       widgetType, widgetURL, haEntityID, haTapAction, haSecAttr, promQuery,
       weatherLoc, weatherLat, weatherLon, releasesRepo, memeSource, memeCadence,
       memeSubreddits, memeAllowNSFW, secretMode, selectedSecretKey, newSecretValue,
-      actionMode, actionLabel, searchEngine, searchPlaceholder, calLabel, iframeHeight,
+      basicUsername, actionMode, actionLabel, wolStatusHost, wolStatusPort,
+      beszelSystem, proxmoxInsecureTLS, tailscaleTailnet, tabsList,
+      searchEngine, searchPlaceholder, calLabel, iframeHeight,
     ];
     void _deps;
     const timer = setTimeout(() => {
@@ -428,7 +532,7 @@
         });
         newSecretKeyName = cleanKey;
       }
-      if (widgetType === "adguard" && secretMode === "new" && basicUsername.trim()) {
+      if ((widgetType === "adguard" || widgetType === "beszel") && secretMode === "new" && basicUsername.trim()) {
         const cleanUserKey = ((newSecretKeyName.trim() || `${slugID}_user`).replace(/[^a-z0-9_]/gi, "_")) + "_user";
         await api("/api/admin/secrets", {
           method: "POST",
@@ -542,6 +646,8 @@
               <WidgetCard
                 boardSlug="_preview"
                 item={previewItem}
+                groupCols={Math.max(boardCols, w)}
+                inEditWrapper={true}
                 canEdit={true}
                 previewMode={true}
                 previewData={previewData}
@@ -553,10 +659,12 @@
 
           <div class="preview-controls">
             <div class="ctrl-group">
-              <span class="lbl-caps">Width</span>
+              <span class="lbl-caps">Width (board {boardCols} cols)</span>
               <div class="seg-row">
-                {#each [{ v: 3, l: "S · 3" }, { v: 4, l: "M · 4" }, { v: 6, l: "L · 6" }, { v: 12, l: "Full · 12" }] as sz}
-                  <button type="button" class="seg-btn" class:active={w === sz.v} onclick={() => (w = sz.v)}>{sz.l}</button>
+                {#each [...new Set([2, 3, 4, 6, 8, boardCols].filter((v) => v <= boardCols))] as sz}
+                  <button type="button" class="seg-btn" class:active={w === sz} onclick={() => (w = sz)}>
+                    {sz === boardCols ? `Full · ${sz}` : sz}
+                  </button>
                 {/each}
               </div>
             </div>
@@ -601,8 +709,9 @@
             <h4>Basics</h4>
             <div class="row-2">
               <label class="f">
-                <span>Group</span>
+                <span>Placement / Group</span>
                 <select class="input" bind:value={targetGroupIdx}>
+                  <option value={-1}>Standalone (Ungrouped on canvas)</option>
                   {#each groups as g, idx}
                     <option value={idx}>{g.name}</option>
                   {/each}
@@ -730,8 +839,18 @@
                       <input class="input mono" bind:value={wolBroadcast} placeholder="255.255.255.255" />
                     </label>
                   </div>
+                  <div class="row-2">
+                    <label class="f">
+                      <span>Status Probe Host / IP (optional live status)</span>
+                      <input class="input mono" bind:value={wolStatusHost} placeholder="192.168.1.50 or http://nas.lan" />
+                    </label>
+                    <label class="f">
+                      <span>Status Probe Port (0 = auto common ports)</span>
+                      <input class="input mono" type="number" min="0" max="65535" bind:value={wolStatusPort} placeholder="0" />
+                    </label>
+                  </div>
                   <div class="hint">
-                    In Docker bridge networks, Wake-on-LAN broadcasts require <code>network_mode: host</code> or your subnet's directed broadcast IP (e.g. <code>192.168.1.255</code>).
+                    Uses non-privileged TCP/HTTP reachability checks (compatible with rootless Docker). Broadcasts work best with <code>network_mode: host</code> or directed subnet broadcast.
                   </div>
                 {/if}
                 <div class="check-row">
@@ -806,8 +925,92 @@
                   <label class="f"><span>Feed / Community URL</span><input class="input" bind:value={widgetURL} placeholder="https://..." /></label>
                 {/if}
                 <label class="check-single"><input type="checkbox" bind:checked={memeAllowNSFW} /> Allow NSFW posts (SFW-only by default)</label>
+              {:else if widgetType === "beszel"}
+                <div class="row-2">
+                  <label class="f">
+                    <span>Beszel Hub URL</span>
+                    <input class="input" bind:value={widgetURL} placeholder="http://beszel.lan:8090" required />
+                  </label>
+                  <label class="f">
+                    <span>System Name or ID (optional — empty = overview)</span>
+                    <input class="input" bind:value={beszelSystem} placeholder="e.g. proxmox-host" />
+                  </label>
+                </div>
+              {:else if widgetType === "proxmox"}
+                <label class="f">
+                  <span>Proxmox API Base URL</span>
+                  <input class="input" bind:value={widgetURL} placeholder="https://10.0.0.2:8006" required />
+                </label>
+                <label class="check-single">
+                  <input type="checkbox" bind:checked={proxmoxInsecureTLS} />
+                  Allow self-signed Proxmox TLS certificate
+                </label>
+                <p class="hint">Enter API Token as <code>user@pam!tokenid=secret-uuid</code> below.</p>
+              {:else if widgetType === "tailscale"}
+                <div class="row-2">
+                  <label class="f">
+                    <span>Tailnet (- for default)</span>
+                    <input class="input mono" bind:value={tailscaleTailnet} placeholder="-" />
+                  </label>
+                  <label class="f">
+                    <span>API Base URL (optional)</span>
+                    <input class="input" bind:value={widgetURL} placeholder="https://api.tailscale.com" />
+                  </label>
+                </div>
+              {:else if widgetType === "tabs"}
+                <div class="tabs-builder">
+                  <div style="display:flex;justify-content:space-between;align-items:center;">
+                    <span class="lbl-caps">Stacked Sub-Widgets</span>
+                    <button
+                      type="button"
+                      class="btn btn-secondary"
+                      onclick={() => (tabsList = [...tabsList, { label: `Tab ${tabsList.length + 1}`, widget: { type: "ping", url: "" } }])}
+                    >
+                      + Add Tab
+                    </button>
+                  </div>
+                  {#each tabsList as tb, tIdx}
+                    <div class="tab-item-row">
+                      <input class="input" bind:value={tb.label} placeholder="Tab label" />
+                      <select class="input" bind:value={tb.widget.type}>
+                        <option value="server-stats">Host Stats</option>
+                        <option value="docker-containers">Docker Containers</option>
+                        <option value="ping">Ping</option>
+                        <option value="beszel">Beszel</option>
+                        <option value="proxmox">Proxmox VE</option>
+                        <option value="tailscale">Tailscale</option>
+                        <option value="speedtest-tracker">Speedtest Tracker</option>
+                        <option value="pihole">Pi-hole</option>
+                        <option value="adguard">AdGuard Home</option>
+                        <option value="prometheus">Prometheus</option>
+                        <option value="home-assistant">Home Assistant</option>
+                        <option value="rss">RSS</option>
+                        <option value="releases">Releases</option>
+                        <option value="weather">Weather</option>
+                        <option value="http-json">HTTP JSON</option>
+                      </select>
+                      {#if !["server-stats", "docker-containers"].includes(tb.widget.type)}
+                        <input
+                          class="input"
+                          value={tb.widget.url || ""}
+                          oninput={(e) => (tb.widget.url = (e.currentTarget as HTMLInputElement).value)}
+                          placeholder="URL (if needed)"
+                        />
+                      {/if}
+                      <button
+                        type="button"
+                        class="btn btn-ghost"
+                        disabled={tabsList.length <= 1}
+                        onclick={() => (tabsList = tabsList.filter((_, i) => i !== tIdx))}
+                        title="Remove tab"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  {/each}
+                </div>
               {:else}
-                <!-- Declarative homelab widgets: pihole, adguard, sonarr, radarr, jellyfin, plex, uptimekuma, moorage, prometheus, http-json -->
+                <!-- Declarative homelab widgets: pihole, adguard, sonarr, radarr, jellyfin, plex, uptimekuma, moorage, prometheus, speedtest-tracker, http-json -->
                 <label class="f">
                   <span>Service API Base URL</span>
                   <input class="input" bind:value={widgetURL} placeholder="http://10.0.0.2:8080" required />
@@ -841,11 +1044,14 @@
                     </select>
                   {:else if secretMode === "new"}
                     <div class="row-2">
-                      {#if widgetType === "adguard"}
-                        <label class="f"><span>Username</span><input class="input" bind:value={basicUsername} /></label>
+                      {#if widgetType === "adguard" || widgetType === "beszel"}
+                        <label class="f">
+                          <span>{widgetType === "beszel" ? "Hub Login Email" : "Username"}</span>
+                          <input class="input" bind:value={basicUsername} placeholder={widgetType === "beszel" ? "admin@example.com" : ""} />
+                        </label>
                       {/if}
                       <label class="f">
-                        <span>{widgetType === "adguard" ? "Password" : "API Key / Token"}</span>
+                        <span>{widgetType === "adguard" || widgetType === "beszel" ? "Password" : "API Key / Token"}</span>
                         <input class="input" type="password" bind:value={newSecretValue} placeholder="Paste key..." />
                       </label>
                     </div>
@@ -856,8 +1062,12 @@
           {/if}
 
           <details class="adv-details" bind:open={advancedOpen}>
-            <summary>Advanced (Refresh interval, Secret key name, Ping URL)</summary>
+            <summary>Advanced (Container badge, Mobile visibility, Bounds, Refresh, Secret key)</summary>
             <div class="adv-grid">
+              <label class="f">
+                <span>Docker Container Name (live status badge)</span>
+                <input class="input mono" bind:value={containerName} placeholder="e.g. jellyfin, nginx" />
+              </label>
               <label class="f">
                 <span>Custom Refresh Interval</span>
                 <input class="input mono" bind:value={widgetRefresh} placeholder="e.g. 30s, 5m" />
@@ -872,7 +1082,25 @@
                 <span>Override Ping Health URL</span>
                 <input class="input" bind:value={ping} placeholder="https://..." />
               </label>
+              <label class="f">
+                <span>Min / Max Columns (0 = default)</span>
+                <div style="display:flex;gap:6px;">
+                  <input class="input mono" type="number" min="0" max={boardCols} bind:value={minW} placeholder="min W" />
+                  <input class="input mono" type="number" min="0" max={boardCols} bind:value={maxW} placeholder="max W" />
+                </div>
+              </label>
+              <label class="f">
+                <span>Min / Max Rows (0 = default)</span>
+                <div style="display:flex;gap:6px;">
+                  <input class="input mono" type="number" min="0" max="12" bind:value={minH} placeholder="min H" />
+                  <input class="input mono" type="number" min="0" max="12" bind:value={maxH} placeholder="max H" />
+                </div>
+              </label>
             </div>
+            <label class="check-single" style="margin-top:8px;">
+              <input type="checkbox" bind:checked={hideOnMobile} />
+              Hide this widget on small mobile screens (&lt; 640px)
+            </label>
           </details>
 
           <footer class="studio-foot">
@@ -1195,6 +1423,21 @@
     padding: 8px 12px;
     border-radius: 8px;
     font-size: 12px;
+  }
+  .tabs-builder {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border-radius: 10px;
+    border: 1px solid var(--rope-strong);
+    background: var(--well);
+  }
+  .tab-item-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1.2fr auto;
+    gap: 6px;
+    align-items: center;
   }
   .studio-foot {
     display: flex;

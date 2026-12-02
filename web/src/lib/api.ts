@@ -46,6 +46,11 @@ export interface BootstrapResponse {
   config_error?: { file: string; line?: number; column?: number; message: string };
 }
 
+export interface TabWidgetConfig {
+  label: string;
+  widget: WidgetConfig;
+}
+
 export interface WidgetConfig {
   type: string;
   url?: string;
@@ -65,6 +70,7 @@ export interface WidgetConfig {
   confirm_text?: string;
   clear_secrets?: string[];
   options?: Record<string, unknown>;
+  tabs?: TabWidgetConfig[];
   has_secrets?: boolean;
 }
 
@@ -79,12 +85,28 @@ export interface ItemConfig {
   description?: string;
   container?: string;
   ping?: string;
+  hide_on_mobile?: boolean;
+  min_w?: number;
+  max_w?: number;
+  min_h?: number;
+  max_h?: number;
   w?: number;
   h?: number;
   x?: number;
   y?: number;
   discovered?: boolean;
   widget?: WidgetConfig;
+}
+
+export interface ContainerStatus {
+  id: string;
+  name: string;
+  image?: string;
+  state: string;
+  status: string;
+  source?: string;
+  cpu_percent?: number;
+  ram_mb?: number;
 }
 
 export interface GroupConfig {
@@ -148,9 +170,15 @@ export interface BoardSummary {
 export interface BoardPayload {
   slug: string;
   title: string;
+  cols?: number;
+  max_width?: string;
+  row_height_px?: number;
+  rows?: number;
+  items?: ItemConfig[];
   groups: GroupConfig[];
   can_edit: boolean;
   kiosk: boolean;
+  view_access?: string;
   revision: string;
   read_only: boolean;
   source_file?: string;

@@ -415,3 +415,89 @@ func BuildWoLMagicPacket(macStr string) ([]byte, error) {
 	}
 	return pkt, nil
 }
+
+// ProbeWoLHost checks whether a Wake-on-LAN target host is awake using unprivileged
+// HTTP HEAD/GET (for URLs) or fast concurrent TCP dials (works inside non-root Docker containers).
+func (s *Service) ProbeWoLHost(ctx context.Context, rawHost string, explicitPort int) map[string]any {
+	target := strings.TrimSpace(rawHost)
+	if target == "" {
+		return nil
+	}
+	start := time.Now()
+	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
+		pCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		defer cancel()
+		req, err := http.NewRequestWithContext(pCtx, http.MethodHead, target, nil)
+		if err == nil {
+			resp, err := s.cache.client.Do(req)
+			if err != nil {
+				reqGet, _ := http.NewRequestWithContext(pCtx, http.MethodGet, target, nil)
+				resp, err = s.cache.client.Do(reqGet)
+			}
+			if err == nil {
+				_ = resp.Body.Close()
+				return map[string]any{
+					"online":     resp.StatusCode < 500,
+					"latency_ms": time.Since(start).Milliseconds(),
+					"probe":      "http",
+				}
+			}
+		}
+		return map[string]any{"online": false, "latency_ms": 0, "probe": "http"}
+	}
+
+	host := target
+	port := explicitPort
+	if h, p, err := net.SplitHostPort(target); err == nil {
+		host = h
+		if pn, err := strconv.Atoi(p); err == nil && pn > 0 {
+			port = pn
+		}
+	}
+
+	dialPort := func(p int, timeout time.Duration) bool {
+		d := net.Dialer{Timeout: timeout}
+		conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(p)))
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+		return true
+	}
+
+	if port > 0 && port <= 65535 {
+		up := dialPort(port, 1500*time.Millisecond)
+		ms := time.Since(start).Milliseconds()
+		if !up {
+			ms = 0
+		}
+		return map[string]any{"online": up, "latency_ms": ms, "probe": fmt.Sprintf("tcp/%d", port)}
+	}
+
+	// Probe common LAN ports concurrently for bare hostnames/IPs.
+	ports := []int{22, 80, 443, 445, 3389, 8080}
+	pCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+	ch := make(chan int, len(ports))
+	for _, p := range ports {
+		go func(pn int) {
+			d := net.Dialer{Timeout: 1100 * time.Millisecond}
+			if conn, err := d.DialContext(pCtx, "tcp", net.JoinHostPort(host, strconv.Itoa(pn))); err == nil {
+				_ = conn.Close()
+				ch <- pn
+				return
+			}
+			ch <- 0
+		}(p)
+	}
+	for range ports {
+		if matched := <-ch; matched > 0 {
+			return map[string]any{
+				"online":     true,
+				"latency_ms": time.Since(start).Milliseconds(),
+				"probe":      fmt.Sprintf("tcp/%d", matched),
+			}
+		}
+	}
+	return map[string]any{"online": false, "latency_ms": 0, "probe": "tcp"}
+}

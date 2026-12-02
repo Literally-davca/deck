@@ -231,4 +231,55 @@ boards:
 	if anonActRec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for unauthenticated widget action, got %d", anonActRec.Code)
 	}
+
+	// 10. PUT /api/boards/{slug}, standalone items in layout, stacked tab ?tab=1, and /containers endpoint.
+	snapLatest := cfgMgr.Snapshot()
+	metaReq := httptest.NewRequest("PUT", "/api/boards/public-home", strings.NewReader(`{"revision":"`+snapLatest.Revision+`","title":"Public Updated","cols":16,"max_width":"1440px","row_height_px":104,"view_access":["public"]}`))
+	for _, c := range cookies {
+		metaReq.AddCookie(c)
+	}
+	metaReq.Header.Set(auth.CSRFHeader, csrfVal)
+	metaRec := httptest.NewRecorder()
+	h.ServeHTTP(metaRec, metaReq)
+	if metaRec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/boards/public-home = %d %s", metaRec.Code, metaRec.Body.String())
+	}
+
+	snapLatest = cfgMgr.Snapshot()
+	standaloneLayout := `{"revision":"` + snapLatest.Revision + `","items":[{"id":"tabcard","name":"Host Stack","w":6,"h":2,"x":1,"y":1,"hide_on_mobile":true,"widget":{"type":"tabs","tabs":[{"label":"Sys","widget":{"type":"server-stats"}},{"label":"Cal","widget":{"type":"calendar","options":{"label":"Now"}}}]}}],"groups":[{"name":"Pub","items":[]}]}`
+	slReq := httptest.NewRequest("PUT", "/api/boards/public-home/layout", strings.NewReader(standaloneLayout))
+	for _, c := range cookies {
+		slReq.AddCookie(c)
+	}
+	slReq.Header.Set(auth.CSRFHeader, csrfVal)
+	slRec := httptest.NewRecorder()
+	h.ServeHTTP(slRec, slReq)
+	if slRec.Code != http.StatusOK {
+		t.Fatalf("PUT layout with standalone items = %d %s", slRec.Code, slRec.Body.String())
+	}
+
+	getBRec := httptest.NewRecorder()
+	h.ServeHTTP(getBRec, httptest.NewRequest("GET", "/api/boards/public-home", nil))
+	var bResp struct {
+		Cols  int `json:"cols"`
+		Items []struct {
+			ID string `json:"id"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(getBRec.Body.Bytes(), &bResp)
+	if bResp.Cols != 16 || len(bResp.Items) != 1 || bResp.Items[0].ID != "tabcard" {
+		t.Fatalf("unexpected GET /api/boards/public-home: %s", getBRec.Body.String())
+	}
+
+	tabWRec := httptest.NewRecorder()
+	h.ServeHTTP(tabWRec, httptest.NewRequest("GET", "/api/boards/public-home/widgets/tabcard?tab=1", nil))
+	if tabWRec.Code != http.StatusOK || !strings.Contains(tabWRec.Body.String(), `"tab_type":"calendar"`) {
+		t.Fatalf("expected tab=1 calendar evaluation, got %d %s", tabWRec.Code, tabWRec.Body.String())
+	}
+
+	cRec := httptest.NewRecorder()
+	h.ServeHTTP(cRec, httptest.NewRequest("GET", "/api/boards/public-home/containers", nil))
+	if cRec.Code != http.StatusOK || !strings.Contains(cRec.Body.String(), `"containers"`) {
+		t.Fatalf("expected 200 containers JSON, got %d %s", cRec.Code, cRec.Body.String())
+	}
 }

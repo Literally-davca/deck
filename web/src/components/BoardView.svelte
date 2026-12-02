@@ -1,6 +1,14 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { api, type Actor, type BoardPayload, type BoardSummary, type PersonalBookmark, type PinnedLink } from "../lib/api";
+  import {
+    api,
+    type Actor,
+    type BoardPayload,
+    type BoardSummary,
+    type ContainerStatus,
+    type PersonalBookmark,
+    type PinnedLink,
+  } from "../lib/api";
   import { clampSpan, groupColumns } from "../lib/grid";
   import WidgetCard from "./WidgetCard.svelte";
 
@@ -11,11 +19,13 @@
     authMode: string;
     activeSlug: string;
     globalPinnedLinks: PinnedLink[];
+    containers?: Record<string, ContainerStatus>;
     onSelectBoard: (slug: string) => void;
     onEnterEdit: () => void;
     onOpenSettings: () => void;
     onOpenLogin: () => void;
     onLogout: () => void;
+    onOpenCommandPalette?: () => void;
     onRefresh?: () => void;
   }
 
@@ -26,11 +36,13 @@
     authMode,
     activeSlug,
     globalPinnedLinks = [],
+    containers = {},
     onSelectBoard,
     onEnterEdit,
     onOpenSettings,
     onOpenLogin,
     onLogout,
+    onOpenCommandPalette,
     onRefresh,
   }: Props = $props();
 
@@ -102,11 +114,33 @@
   });
 
   function onGlobalKey(ev: KeyboardEvent) {
-    if ((ev.key === "/" || (ev.key.toLowerCase() === "k" && (ev.ctrlKey || ev.metaKey))) && document.activeElement?.tagName !== "INPUT" && document.activeElement?.tagName !== "TEXTAREA") {
+    if (ev.key === "/" && document.activeElement?.tagName !== "INPUT" && document.activeElement?.tagName !== "TEXTAREA") {
       ev.preventDefault();
       searchEl?.focus();
     }
   }
+
+  const boardCols = $derived(board?.cols || 12);
+  const boardMaxWidth = $derived(
+    board?.max_width === "full" || board?.max_width === "100%"
+      ? "100%"
+      : board?.max_width
+        ? board.max_width
+        : "var(--container-max)"
+  );
+  const rowHeightCSS = $derived(board?.row_height_px && board.row_height_px > 0 ? `${board.row_height_px}px` : "auto");
+
+  const filteredStandalone = $derived.by(() => {
+    if (!board?.items) return [];
+    const q = searchTerm.trim().toLowerCase();
+    if (!q) return board.items;
+    return board.items.filter(
+      (it) =>
+        it.name.toLowerCase().includes(q) ||
+        (it.description || "").toLowerCase().includes(q) ||
+        (it.href || "").toLowerCase().includes(q)
+    );
+  });
 
   const filteredGroups = $derived.by(() => {
     if (!board) return [];
@@ -132,7 +166,7 @@
 
 <svelte:window onkeydown={onGlobalKey} />
 
-<div class="shell">
+<div class="shell" style={`max-width:${boardMaxWidth};`}>
   {#if !board?.kiosk}
     <header class="topbar">
       <div class="brand">
@@ -154,11 +188,14 @@
       </div>
 
       <div class="top-actions">
+        <button type="button" class="btn btn-ghost cmd-pill" onclick={() => onOpenCommandPalette?.()} title="Command Palette (Ctrl+K)">
+          ⌘K
+        </button>
         <input
           bind:this={searchEl}
           bind:value={searchTerm}
           class="input search-box"
-          placeholder="Quick launch... (/)"
+          placeholder="Filter... (/)"
           aria-label="Filter services"
         />
         {#if board?.can_edit && !board?.read_only}
@@ -239,7 +276,7 @@
       <h2>No accessible boards</h2>
       <p>Your account does not currently have view access to any board, or no boards are configured.</p>
     </div>
-  {:else if filteredGroups.length === 0}
+  {:else if filteredGroups.length === 0 && filteredStandalone.length === 0}
     <div class="card empty-state">
       <h2>{searchTerm ? "No matching services" : "Add your first service or scan Docker"}</h2>
       <p>{searchTerm ? "Try another search term." : "Switch to Edit mode or configure Docker discovery in Settings."}</p>
@@ -248,19 +285,39 @@
       {/if}
     </div>
   {:else}
-    <div class="board-groups-grid">
+    {#if filteredStandalone.length > 0}
+      <section class="standalone-section" aria-label="Standalone widgets">
+        <div
+          class="deck-grid"
+          style={`grid-template-columns: repeat(${boardCols}, minmax(0, 1fr)); grid-auto-rows: ${rowHeightCSS};`}
+        >
+          {#each filteredStandalone as item (item.id || item.name)}
+            <WidgetCard
+              boardSlug={board.slug}
+              {item}
+              kiosk={board.kiosk}
+              canEdit={board.can_edit}
+              groupCols={boardCols}
+              containerStatus={item.container ? containers[item.container] || null : null}
+            />
+          {/each}
+        </div>
+      </section>
+    {/if}
+
+    <div class="board-groups-grid" style={`grid-template-columns: repeat(${boardCols}, minmax(0, 1fr));`}>
       {#each filteredGroups as group}
-        {@const gCols = groupColumns(group)}
-        {@const gW = clampSpan(group.w, 12, 12)}
-        {@const gH = clampSpan(group.h, 1, 6)}
+        {@const gCols = groupColumns(group, boardCols)}
+        {@const gW = clampSpan(group.w, boardCols, boardCols)}
+        {@const gH = Math.max(0, Math.min(12, group.h || 0))}
         <section
           class="group-section"
-          style={`grid-column: span ${gW}; grid-row: span ${gH};`}
+          style={`grid-column: span ${gW};${gH > 0 ? ` grid-row: span ${gH};` : ""}`}
         >
           <h2 class="section-title">{group.name} <span class="count">{group.items?.length || 0}</span></h2>
           <div
             class="deck-grid"
-            style={`grid-template-columns: repeat(${gCols}, minmax(0, 1fr));`}
+            style={`grid-template-columns: repeat(${gCols}, minmax(0, 1fr)); grid-auto-rows: ${rowHeightCSS};`}
           >
             {#each group.items || [] as item (item.id || item.name)}
               <WidgetCard
@@ -269,6 +326,7 @@
                 kiosk={board.kiosk}
                 canEdit={board.can_edit}
                 groupCols={gCols}
+                containerStatus={item.container ? containers[item.container] || null : null}
               />
             {/each}
           </div>
@@ -352,9 +410,17 @@
     font-size: 11px;
     color: var(--haze);
   }
+  .standalone-section {
+    display: flex;
+    flex-direction: column;
+  }
+  .cmd-pill {
+    font-size: 12px;
+    font-family: var(--font-mono);
+    padding: 0 10px;
+  }
   .board-groups-grid {
     display: grid;
-    grid-template-columns: repeat(12, minmax(0, 1fr));
     grid-auto-flow: dense;
     gap: 20px;
     align-items: start;
@@ -458,7 +524,7 @@
   }
   @media (max-width: 1023px) {
     .board-groups-grid {
-      grid-template-columns: repeat(6, minmax(0, 1fr));
+      grid-template-columns: repeat(6, minmax(0, 1fr)) !important;
     }
     .group-section {
       grid-column: 1 / -1 !important;

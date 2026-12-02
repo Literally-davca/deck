@@ -183,19 +183,49 @@ func (s *Service) EvaluateWidget(ctx context.Context, cfg *config.DeckConfig, se
 		return s.evalFeedWidget(ctx, board.Slug, item.ID, w, secrets, force)
 	case "meme":
 		return s.memes.GetActive(ctx, board.Slug, item.ID, w, force)
+	case "beszel":
+		return s.evalBeszel(ctx, board.Slug, item.ID, w, secrets, force)
+	case "proxmox":
+		return s.evalProxmox(ctx, board.Slug, item.ID, w, secrets, force)
+	case "tailscale":
+		return s.evalTailscale(ctx, board.Slug, item.ID, w, secrets, force)
+	case "speedtest-tracker":
+		return s.evalSpeedtestTracker(ctx, board.Slug, item.ID, w, secrets, force)
+	case "tabs":
+		return s.EvaluateWidgetTab(ctx, cfg, secrets, board, item, 0, force)
 	case "home-assistant":
 		return s.cache.GetOrFetch(ctx, "widget:"+board.Slug+":"+item.ID+":ha", parseDurationOr(w.Refresh, 10*time.Second), force, func(ctx context.Context) (any, error) {
 			return s.fetchHomeAssistantState(ctx, cfg, secrets, w)
 		})
 	case "action":
+		mode := optStr(w.Options, "mode", "webhook")
+		statusHost := optStr(w.Options, "status_host", "")
+		baseData := map[string]any{
+			"mode":          mode,
+			"label":         optStr(w.Options, "label", "Run action"),
+			"confirm":       w.Confirm,
+			"confirm_text":  w.ConfirmText,
+			"allow_viewers": w.AllowViewers,
+		}
+		if mode == "wol" && statusHost != "" {
+			statusPort := 0
+			if pf, ok := w.Options["status_port"].(float64); ok && pf > 0 {
+				statusPort = int(pf)
+			} else if pi, ok := w.Options["status_port"].(int); ok && pi > 0 {
+				statusPort = pi
+			}
+			probeRes := s.cache.GetOrFetch(ctx, fmt.Sprintf("widget:%s:%s:wolstatus", board.Slug, item.ID), parseDurationOr(w.Refresh, 15*time.Second), force, func(ctx context.Context) (any, error) {
+				out := s.ProbeWoLHost(ctx, statusHost, statusPort)
+				for k, v := range baseData {
+					out[k] = v
+				}
+				out["status_host"] = statusHost
+				return out, nil
+			})
+			return probeRes
+		}
 		return CacheResult{
-			Data: map[string]any{
-				"mode":          optStr(w.Options, "mode", "webhook"),
-				"label":         optStr(w.Options, "label", "Run action"),
-				"confirm":       w.Confirm,
-				"confirm_text":  w.ConfirmText,
-				"allow_viewers": w.AllowViewers,
-			},
+			Data:      baseData,
 			FetchedAt: time.Now(),
 		}
 	case "iframe":

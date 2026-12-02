@@ -1,10 +1,9 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import { EditorState } from "@codemirror/state";
-  import { EditorView, lineNumbers } from "@codemirror/view";
+  import { EditorView, lineNumbers, keymap } from "@codemirror/view";
   import { yaml } from "@codemirror/lang-yaml";
   import { defaultKeymap } from "@codemirror/commands";
-  import { keymap } from "@codemirror/view";
   import { api } from "../lib/api";
 
   interface Props {
@@ -22,6 +21,7 @@
   let sourceFile = $state("deck.yaml");
   let errorMsg = $state("");
   let saving = $state(false);
+  let fullscreen = $state(true);
   let currentRev = $state(untrack(() => revision));
 
   async function loadYAML() {
@@ -43,7 +43,7 @@
   }
 
   async function saveYAML() {
-    if (!view) return;
+    if (!view || saving) return;
     saving = true;
     errorMsg = "";
     try {
@@ -66,6 +66,15 @@
     }
   }
 
+  function handleWindowKey(ev: KeyboardEvent) {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
+      ev.preventDefault();
+      saveYAML();
+    } else if (ev.key === "Escape" && fullscreen) {
+      onClose();
+    }
+  }
+
   onMount(() => {
     if (!hostEl) return;
     view = new EditorView({
@@ -77,6 +86,7 @@
           keymap.of(defaultKeymap),
           EditorView.theme({
             "&": { height: "100%", backgroundColor: "var(--well)", color: "var(--foam)", fontFamily: "var(--font-mono)", fontSize: "13px" },
+            ".cm-scroller": { overflow: "auto" },
             ".cm-gutters": { backgroundColor: "var(--well)", color: "var(--murk)", borderRight: "1px solid var(--rope-strong)" },
             ".cm-activeLine": { backgroundColor: "var(--compass-wash)" },
           }),
@@ -100,25 +110,37 @@
   });
 </script>
 
-<aside class="card drawer" aria-label="YAML Editor Drawer">
+<svelte:window onkeydown={handleWindowKey} />
+
+<div
+  class="card drawer"
+  class:fullscreen
+  role="dialog"
+  aria-modal={fullscreen}
+  aria-label="YAML Editor"
+>
   <div class="drawer-head">
-    <div>
+    <div style="display:flex;align-items:center;gap:10px;min-width:0;">
       <strong>YAML Editor</strong>
       <span class="mono file-badge">{sourceFile}</span>
+      <span class="shortcut-hint mono">Ctrl+S</span>
     </div>
-    <div style="display:flex;gap:6px;">
-      <button class="btn btn-secondary" onclick={loadYAML}>Reload</button>
-      <button class="btn btn-primary" disabled={saving} onclick={saveYAML}>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button type="button" class="btn btn-ghost" onclick={() => (fullscreen = !fullscreen)}>
+        {fullscreen ? "Dock Side Drawer" : "Fullscreen"}
+      </button>
+      <button type="button" class="btn btn-secondary" onclick={loadYAML}>Reload</button>
+      <button type="button" class="btn btn-primary" disabled={saving} onclick={saveYAML}>
         {saving ? "Saving..." : "Apply YAML"}
       </button>
-      <button class="btn btn-ghost" onclick={onClose}>Close</button>
+      <button type="button" class="btn btn-ghost" onclick={onClose}>Close</button>
     </div>
   </div>
   <div class="drawer-body" bind:this={hostEl}></div>
   {#if errorMsg}
     <div class="drawer-err mono">{errorMsg}</div>
   {/if}
-</aside>
+</div>
 
 <style>
   .drawer {
@@ -126,31 +148,45 @@
     top: 64px;
     right: 16px;
     bottom: 16px;
-    width: min(480px, calc(100vw - 32px));
-    z-index: 45;
+    width: min(520px, calc(100vw - 32px));
+    z-index: 55;
     display: flex;
     flex-direction: column;
     overflow: hidden;
+  }
+  .drawer.fullscreen {
+    inset: 0;
+    width: 100vw;
+    border-radius: 0;
+    z-index: 70;
   }
   .drawer-head {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    padding: 10px 14px;
+    padding: 12px 18px;
+    background: var(--pier);
     border-bottom: 1px solid var(--rope-strong);
-    gap: 8px;
+    gap: 10px;
+    flex-wrap: wrap;
   }
   .file-badge {
-    margin-left: 8px;
-    font-size: 11px;
+    font-size: 12px;
     color: var(--compass-text);
+  }
+  .shortcut-hint {
+    font-size: 11px;
+    color: var(--haze);
+    padding: 1px 6px;
+    border: 1px solid var(--rope-strong);
+    border-radius: 5px;
   }
   .drawer-body {
     flex: 1;
-    overflow: auto;
+    overflow: hidden;
   }
   .drawer-err {
-    padding: 10px 14px;
+    padding: 10px 18px;
     background: var(--adrift-wash);
     color: var(--adrift-text);
     font-size: 12px;

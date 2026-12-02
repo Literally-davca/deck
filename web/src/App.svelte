@@ -1,16 +1,25 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, type BootstrapResponse, type BoardPayload, type BoardSummary, type ThemeConfig } from "./lib/api";
+  import {
+    api,
+    type BootstrapResponse,
+    type BoardPayload,
+    type BoardSummary,
+    type ContainerStatus,
+    type ThemeConfig,
+  } from "./lib/api";
   import BoardView from "./components/BoardView.svelte";
 
   let boot = $state<BootstrapResponse | null>(null);
   let boards = $state<BoardSummary[]>([]);
   let activeSlug = $state("main");
   let board = $state<BoardPayload | null>(null);
+  let containers = $state<Record<string, ContainerStatus>>({});
 
   let editMode = $state(false);
   let settingsOpen = $state(false);
   let loginOpen = $state(false);
+  let paletteOpen = $state(false);
   let cssVersion = $state("1");
 
   // Lazy-loaded chunks (zero edit/admin/codemirror JS loaded in View Mode)
@@ -18,6 +27,7 @@
   let EditModeComp = $state<typeof import("./components/EditModeOverlay.svelte").default | null>(null);
   let SettingsComp = $state<typeof import("./components/SettingsModal.svelte").default | null>(null);
   let LoginComp = $state<typeof import("./components/LoginModal.svelte").default | null>(null);
+  let PaletteComp = $state<typeof import("./components/CommandPalette.svelte").default | null>(null);
 
   function applyTheme(t?: ThemeConfig) {
     const preset = t?.preset || "calm";
@@ -70,9 +80,49 @@
 
     const qs = window.location.search;
     try {
-      board = await api<BoardPayload>(`/api/boards/${encodeURIComponent(slug)}${qs}`);
+      const loaded = await api<BoardPayload>(`/api/boards/${encodeURIComponent(slug)}${qs}`);
+      board = loaded;
+      void loadContainersForBoard(loaded);
     } catch {
       board = null;
+      containers = {};
+    }
+  }
+
+  async function loadContainersForBoard(b: BoardPayload | null) {
+    if (!b) {
+      containers = {};
+      return;
+    }
+    const hasContainerBinding =
+      Boolean(b.items?.some((it) => Boolean(it.container))) ||
+      Boolean(b.groups?.some((g) => g.items?.some((it) => Boolean(it.container))));
+    if (!hasContainerBinding) {
+      containers = {};
+      return;
+    }
+    try {
+      const res = await api<{ containers?: Record<string, ContainerStatus> }>(
+        `/api/boards/${encodeURIComponent(b.slug)}/containers`
+      );
+      containers = res.containers || {};
+    } catch {
+      containers = {};
+    }
+  }
+
+  async function openCommandPalette() {
+    if (!PaletteComp) {
+      PaletteComp = (await import("./components/CommandPalette.svelte")).default;
+    }
+    paletteOpen = !paletteOpen;
+  }
+
+  function handleAppKey(ev: KeyboardEvent) {
+    if (!boot?.initialized) return;
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
+      ev.preventDefault();
+      void openCommandPalette();
     }
   }
 
@@ -117,6 +167,8 @@
   });
 </script>
 
+<svelte:window onkeydown={handleAppKey} />
+
 {#if !boot}
   <div style="padding:32px;color:var(--haze);">Loading Deck...</div>
 {:else if !boot.initialized && OnboardingComp}
@@ -131,8 +183,23 @@
   {#if editMode && board && EditModeComp}
     <EditModeComp
       {board}
+      {containers}
       lowPower={Boolean(boot.theme?.low_power)}
       onSaved={() => { editMode = false; refreshAll(activeSlug); }}
+      onMetaUpdated={(meta) => {
+        if (board) {
+          board = {
+            ...board,
+            revision: meta.revision,
+            title: meta.title,
+            cols: meta.cols,
+            max_width: meta.max_width,
+            row_height_px: meta.row_height_px,
+            kiosk: meta.kiosk,
+            view_access: meta.view_access[0] || board.view_access,
+          };
+        }
+      }}
       onBoardCreated={async (slug) => {
         window.history.pushState({}, "", `/b/${slug}`);
         await refreshAll(slug);
@@ -143,6 +210,7 @@
     <BoardView
       {boards}
       {board}
+      {containers}
       actor={boot.actor || { subject: "", role: "anonymous", authenticated: false }}
       authMode={boot.auth_mode || "edit-only"}
       {activeSlug}
@@ -152,7 +220,22 @@
       onOpenSettings={openSettings}
       onOpenLogin={openLogin}
       onLogout={logout}
+      onOpenCommandPalette={openCommandPalette}
       onRefresh={() => refreshAll(activeSlug)}
+    />
+  {/if}
+
+  {#if paletteOpen && PaletteComp}
+    <PaletteComp
+      {boards}
+      {board}
+      canEdit={Boolean(board?.can_edit)}
+      isAdmin={boot.actor?.role === "admin" || boot.auth_mode === "none"}
+      onSelectBoard={(slug) => { window.history.pushState({}, "", `/b/${slug}`); refreshAll(slug); }}
+      onEnterEdit={enterEdit}
+      onOpenSettings={openSettings}
+      onRefresh={() => refreshAll(activeSlug)}
+      onClose={() => (paletteOpen = false)}
     />
   {/if}
 
