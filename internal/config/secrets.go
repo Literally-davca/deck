@@ -16,7 +16,13 @@ import (
 var (
 	envPlaceholderRe    = regexp.MustCompile(`\$\{([A-Z0-9_]+)\}`)
 	secretPlaceholderRe = regexp.MustCompile(`\$\{secret:([A-Za-z0-9_.-]+)\}`)
+	exactSecretRefRe    = regexp.MustCompile(`^\$\{(secret:[A-Za-z0-9_.-]+|[A-Z0-9_]+)\}$`)
 )
+
+// IsValidSecretRef reports whether s is strictly a ${secret:<key>} or ${ENV_VAR} placeholder.
+func IsValidSecretRef(s string) bool {
+	return exactSecretRefRe.MatchString(strings.TrimSpace(s))
+}
 
 // Secrets holds gitignored credentials stored in secrets.yaml (0600).
 type Secrets struct {
@@ -99,6 +105,25 @@ func SetSecretKey(dataDir, name, value string) error {
 	return SaveSecrets(dataDir, s)
 }
 
+// ListSecretKeys returns sorted secret key names stored in secrets.yaml (never secret values).
+func ListSecretKeys(dataDir string) ([]string, error) {
+	s, err := LoadSecrets(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(s.Keys))
+	for k := range s.Keys {
+		keys = append(keys, k)
+	}
+	// deterministic alphabetical sort without adding extra imports
+	for i := 1; i < len(keys); i++ {
+		for j := i; j > 0 && keys[j] < keys[j-1]; j-- {
+			keys[j], keys[j-1] = keys[j-1], keys[j]
+		}
+	}
+	return keys, nil
+}
+
 // InterpolateString resolves ${ENV_VAR} and ${secret:name} in memory without modifying disk YAML.
 // Returns resolved text and a list of missing variable/secret names.
 func InterpolateString(in string, s *Secrets, lookupEnv func(string) (string, bool)) (string, []string) {
@@ -149,6 +174,11 @@ func CleanConfigForClient(src *DeckConfig) *DeckConfig {
 		mc := *src.Discovery.Moorage
 		mc.Token = ""
 		cp.Discovery.Moorage = &mc
+	}
+	if src.Integrations.HomeAssistant != nil {
+		hc := *src.Integrations.HomeAssistant
+		hc.Token = ""
+		cp.Integrations.HomeAssistant = &hc
 	}
 	cp.Groups = cleanGroups(src.Groups)
 	if len(src.Boards) > 0 {

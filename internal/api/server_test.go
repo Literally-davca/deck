@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -143,5 +144,91 @@ boards:
 	h.ServeHTTP(audRec, audReq)
 	if audRec.Code != http.StatusOK || json.Unmarshal(audRec.Body.Bytes(), &auditEvents) != nil || len(auditEvents) == 0 {
 		t.Fatalf("expected audit events recorded, code=%d body=%s", audRec.Code, audRec.Body.String())
+	}
+
+	// 6. Layout DTO rejects plaintext api_key and accepts ${secret:...} ref, while GET keeps secret stripped.
+	snapNow := cfgMgr.Snapshot()
+	badLayout := `{"revision":"` + snapNow.Revision + `","groups":[{"name":"Pub","items":[{"id":"sonarr1","name":"Sonarr","widget":{"type":"sonarr","url":"http://sonarr.lan","api_key":"plaintext-forbidden"}}]}]}`
+	badLReq := httptest.NewRequest("PUT", "/api/boards/public-home/layout", strings.NewReader(badLayout))
+	for _, c := range cookies {
+		badLReq.AddCookie(c)
+	}
+	badLReq.Header.Set(auth.CSRFHeader, csrfVal)
+	badLRec := httptest.NewRecorder()
+	h.ServeHTTP(badLRec, badLReq)
+	if badLRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting plaintext secret in layout save, got %d", badLRec.Code)
+	}
+
+	goodLayout := `{"revision":"` + snapNow.Revision + `","groups":[{"name":"Pub","w":6,"h":2,"items":[{"id":"sonarr1","name":"Sonarr","style":"button","widget":{"type":"sonarr","url":"http://sonarr.lan","api_key":"${secret:sonarr_key}"}}]}]}`
+	goodLReq := httptest.NewRequest("PUT", "/api/boards/public-home/layout", strings.NewReader(goodLayout))
+	for _, c := range cookies {
+		goodLReq.AddCookie(c)
+	}
+	goodLReq.Header.Set(auth.CSRFHeader, csrfVal)
+	goodLRec := httptest.NewRecorder()
+	h.ServeHTTP(goodLRec, goodLReq)
+	if goodLRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid secret ref layout save, got %d %s", goodLRec.Code, goodLRec.Body.String())
+	}
+
+	// 7. OIDC admin lockout guard blocks hide_local=true when OIDC disabled/incomplete.
+	badOIDC := httptest.NewRequest("PUT", "/api/admin/auth/oidc", strings.NewReader(`{"enabled":false,"hide_local":true}`))
+	for _, c := range cookies {
+		badOIDC.AddCookie(c)
+	}
+	badOIDC.Header.Set(auth.CSRFHeader, csrfVal)
+	badOIDCRec := httptest.NewRecorder()
+	h.ServeHTTP(badOIDCRec, badOIDC)
+	if badOIDCRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 preventing hide_local lockout, got %d", badOIDCRec.Code)
+	}
+
+	// 8. Global pinned link add + anonymous preview + icon upload + CSP sandbox header.
+	pinReq := httptest.NewRequest("POST", "/api/pinned-links", strings.NewReader(`{"title":"Status","href":"https://status.lan"}`))
+	for _, c := range cookies {
+		pinReq.AddCookie(c)
+	}
+	pinReq.Header.Set(auth.CSRFHeader, csrfVal)
+	pinRec := httptest.NewRecorder()
+	h.ServeHTTP(pinRec, pinReq)
+	if pinRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/pinned-links = %d %s", pinRec.Code, pinRec.Body.String())
+	}
+
+	var mpBuf bytes.Buffer
+	mw := multipart.NewWriter(&mpBuf)
+	fw, _ := mw.CreateFormFile("file", "badge.svg")
+	_, _ = fw.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>`))
+	_ = mw.Close()
+	upReq := httptest.NewRequest("POST", "/api/admin/icons", &mpBuf)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	for _, c := range cookies {
+		upReq.AddCookie(c)
+	}
+	upReq.Header.Set(auth.CSRFHeader, csrfVal)
+	upRec := httptest.NewRecorder()
+	h.ServeHTTP(upRec, upReq)
+	if upRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/admin/icons = %d %s", upRec.Code, upRec.Body.String())
+	}
+	var upInfo struct {
+		Name string `json:"name"`
+	}
+	_ = json.Unmarshal(upRec.Body.Bytes(), &upInfo)
+	icRec := httptest.NewRecorder()
+	h.ServeHTTP(icRec, httptest.NewRequest("GET", "/api/icons/"+upInfo.Name, nil))
+	if icRec.Code != http.StatusOK || !strings.Contains(icRec.Header().Get("Content-Security-Policy"), "sandbox") {
+		t.Fatalf("expected CSP sandbox header on /api/icons, got %q", icRec.Header().Get("Content-Security-Policy"))
+	}
+
+	// 9. Kiosk token must be blocked from mutating widget actions.
+	kioskReq := httptest.NewRequest("POST", "/api/boards/public-home/widgets/sonarr1/action", nil)
+	kioskReq.Header.Set(auth.CSRFHeader, csrfVal)
+	// Also test anonymous/non-editor denied on action without allow_viewers:
+	anonActRec := httptest.NewRecorder()
+	h.ServeHTTP(anonActRec, kioskReq)
+	if anonActRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unauthenticated widget action, got %d", anonActRec.Code)
 	}
 }

@@ -183,9 +183,58 @@ func (s *Service) EvaluateWidget(ctx context.Context, cfg *config.DeckConfig, se
 		return s.evalFeedWidget(ctx, board.Slug, item.ID, w, secrets, force)
 	case "meme":
 		return s.memes.GetActive(ctx, board.Slug, item.ID, w, force)
+	case "home-assistant":
+		return s.cache.GetOrFetch(ctx, "widget:"+board.Slug+":"+item.ID+":ha", parseDurationOr(w.Refresh, 10*time.Second), force, func(ctx context.Context) (any, error) {
+			return s.fetchHomeAssistantState(ctx, cfg, secrets, w)
+		})
+	case "action":
+		return CacheResult{
+			Data: map[string]any{
+				"mode":          optStr(w.Options, "mode", "webhook"),
+				"label":         optStr(w.Options, "label", "Run action"),
+				"confirm":       w.Confirm,
+				"confirm_text":  w.ConfirmText,
+				"allow_viewers": w.AllowViewers,
+			},
+			FetchedAt: time.Now(),
+		}
+	case "iframe":
+		u, err := url.Parse(strings.TrimSpace(w.URL))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return CacheResult{Error: "valid http(s) iframe URL is required"}
+		}
+		hPx := 260
+		if hf, ok := w.Options["height_px"].(float64); ok && hf >= 120 && hf <= 900 {
+			hPx = int(hf)
+		} else if hi, ok := w.Options["height_px"].(int); ok && hi >= 120 && hi <= 900 {
+			hPx = hi
+		}
+		return CacheResult{
+			Data: map[string]any{
+				"url":       u.String(),
+				"height_px": hPx,
+			},
+			FetchedAt: time.Now(),
+		}
 	default:
 		return s.evalDeclarative(ctx, board.Slug, item.ID, w, secrets, "summary", force)
 	}
+}
+
+// PreviewWidget evaluates a draft widget configuration for Widget Studio live preview
+// with a strict 5s timeout and isolated temporary cache keys so unsaved edits never pollute active tiles.
+func (s *Service) PreviewWidget(ctx context.Context, cfg *config.DeckConfig, secrets *config.Secrets, item *config.ItemConfig) CacheResult {
+	if item == nil || item.Widget == nil {
+		return CacheResult{Error: "item has no widget"}
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	previewItem := *item
+	previewItem.ID = fmt.Sprintf("_preview_%d", time.Now().UnixNano())
+	if previewItem.Widget.Type == "meme" {
+		return s.memes.PreviewMeme(pCtx, previewItem.Widget)
+	}
+	return s.EvaluateWidget(pCtx, cfg, secrets, &config.BoardSpec{Slug: "_preview"}, &previewItem, true)
 }
 
 // ProxyAllowedEndpoint validates endpointKey against the widget's server-side allowlist and returns raw JSON.

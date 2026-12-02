@@ -80,24 +80,45 @@ func (s *Server) Handler() http.Handler {
 
 	// Boards, AST Layout & YAML Drawer
 	mux.HandleFunc("GET /api/boards", s.handleListBoards)
+	mux.HandleFunc("POST /api/boards", s.requireEditor(s.withCSRF(s.handleCreateBoard)))
 	mux.HandleFunc("GET /api/boards/{slug}", s.handleGetBoard)
+	mux.HandleFunc("DELETE /api/boards/{slug}", s.requireAdmin(s.withCSRF(s.handleDeleteBoard)))
 	mux.HandleFunc("PUT /api/boards/{slug}/layout", s.withCSRF(s.handleUpdateBoardLayout))
 	mux.HandleFunc("GET /api/boards/{slug}/yaml", s.handleGetBoardYAML)
 	mux.HandleFunc("PUT /api/boards/{slug}/yaml", s.withCSRF(s.handlePutBoardYAML))
 	mux.HandleFunc("POST /api/boards/{slug}/undo", s.withCSRF(s.handleBoardUndo))
 	mux.HandleFunc("POST /api/boards/{slug}/kiosk-token", s.withCSRF(s.handleRotateKioskToken))
 
+	// Global Pinned Links
+	mux.HandleFunc("GET /api/pinned-links", s.handleListPinnedLinks)
+	mux.HandleFunc("POST /api/pinned-links", s.requireEditor(s.withCSRF(s.handleAddPinnedLink)))
+	mux.HandleFunc("DELETE /api/pinned-links/{id}", s.requireEditor(s.withCSRF(s.handleDeletePinnedLink)))
+
 	// Theme & Custom CSS
 	mux.HandleFunc("GET /api/custom.css", s.handleGetCustomCSS)
 	mux.HandleFunc("PUT /api/custom.css", s.requireAdmin(s.withCSRF(s.handlePutCustomCSS)))
 	mux.HandleFunc("PUT /api/theme", s.requireAdmin(s.withCSRF(s.handleUpdateTheme)))
 
-	// Widgets, Meme Cadence & Icons
+	// Widgets, Actions, Preview, Meme Cadence & Icons
 	mux.HandleFunc("GET /api/boards/{slug}/widgets/{id}", s.handleGetWidget)
+	mux.HandleFunc("POST /api/boards/{slug}/widgets/{id}/action", s.withCSRF(s.handleWidgetAction))
 	mux.HandleFunc("GET /api/boards/{slug}/items/{id}/proxy/{endpoint}", s.handleProxyEndpoint)
 	mux.HandleFunc("POST /api/boards/{slug}/widgets/{id}/next", s.withCSRF(s.handleMemeNext))
 	mux.HandleFunc("GET /api/boards/{slug}/widgets/{id}/image", s.handleMemeImage)
+	mux.HandleFunc("POST /api/admin/widgets/preview", s.requireEditor(s.withCSRF(s.handlePreviewWidget)))
 	mux.HandleFunc("GET /api/icons/{name}", s.handleIcon)
+	mux.HandleFunc("GET /api/admin/icons", s.requireEditor(s.handleListIcons))
+	mux.HandleFunc("POST /api/admin/icons", s.requireEditor(s.withCSRF(s.handleUploadIcon)))
+	mux.HandleFunc("DELETE /api/admin/icons/{name}", s.requireAdmin(s.withCSRF(s.handleDeleteIcon)))
+
+	// OIDC & Integrations Config
+	mux.HandleFunc("GET /api/admin/auth/oidc", s.requireAdmin(s.handleGetOIDC))
+	mux.HandleFunc("PUT /api/admin/auth/oidc", s.requireAdmin(s.withCSRF(s.handlePutOIDC)))
+	mux.HandleFunc("POST /api/admin/auth/oidc/test", s.requireAdmin(s.withCSRF(s.handleTestOIDC)))
+	mux.HandleFunc("GET /api/admin/integrations/home-assistant", s.requireAdmin(s.handleGetHomeAssistant))
+	mux.HandleFunc("PUT /api/admin/integrations/home-assistant", s.requireAdmin(s.withCSRF(s.handlePutHomeAssistant)))
+	mux.HandleFunc("POST /api/admin/integrations/home-assistant/test", s.requireAdmin(s.withCSRF(s.handleTestHomeAssistant)))
+	mux.HandleFunc("GET /api/admin/integrations/home-assistant/entities", s.requireEditor(s.handleListHomeAssistantEntities))
 
 	// Per-User Personal Bookmarks
 	mux.HandleFunc("GET /api/me/bookmarks", s.requireAuth(s.handleListMyBookmarks))
@@ -114,6 +135,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/admin/users", s.requireAdmin(s.withCSRF(s.handleCreateUser)))
 	mux.HandleFunc("DELETE /api/admin/users/{username}", s.requireAdmin(s.withCSRF(s.handleDeleteUser)))
 	mux.HandleFunc("POST /api/admin/sessions/rotate", s.requireAdmin(s.withCSRF(s.handleRotateSessions)))
+	mux.HandleFunc("GET /api/admin/secrets", s.requireEditor(s.handleListSecrets))
 	mux.HandleFunc("POST /api/admin/secrets", s.requireAdmin(s.withCSRF(s.handleSetSecret)))
 	mux.HandleFunc("GET /api/admin/audit", s.requireAdmin(s.handleGetAudit))
 	mux.Handle("GET /api/events", s.sse)
@@ -177,6 +199,21 @@ func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func (s *Server) requireEditor(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		act, snap := s.actorAndConfig(r)
+		if snap != nil && snap.Config != nil && strings.EqualFold(snap.Config.Auth.Mode, "none") {
+			next(w, r)
+			return
+		}
+		if !act.Authenticated || (act.Role != auth.RoleAdmin && act.Role != auth.RoleEditor) {
+			writeErr(w, http.StatusForbidden, "Editor or administrator access required")
+			return
+		}
+		next(w, r)
+	}
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": s.version})
 }
@@ -198,10 +235,17 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	resp["actor"] = act
 	resp["auth_mode"] = clean.Auth.Mode
 	resp["oidc_enabled"] = clean.Auth.OIDC != nil && clean.Auth.OIDC.Enabled
+	if clean.Auth.OIDC != nil {
+		resp["oidc_display_name"] = clean.Auth.OIDC.DisplayName
+		resp["oidc_auto_redirect"] = clean.Auth.OIDC.AutoRedirect
+		resp["oidc_hide_local"] = clean.Auth.OIDC.HideLocal
+	}
 	resp["passkeys_enabled"] = clean.Auth.PasskeysEnabled
 	resp["theme"] = clean.Theme
 	resp["revision"] = snap.Revision
 	resp["read_only"] = snap.ReadOnly
+	resp["pinned_links"] = clean.PinnedLinks
+	resp["ha_configured"] = clean.Integrations.HomeAssistant != nil && strings.TrimSpace(clean.Integrations.HomeAssistant.URL) != ""
 	if auth.CanAdmin(act) && snap.LastError != nil {
 		resp["config_error"] = snap.LastError
 	}
@@ -523,6 +567,137 @@ func (s *Server) handleGetBoard(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type layoutWidgetInput struct {
+	Type         string                   `json:"type"`
+	URL          string                   `json:"url"`
+	Socket       string                   `json:"socket"`
+	APIKey       string                   `json:"api_key"`
+	Username     string                   `json:"username"`
+	Password     string                   `json:"password"`
+	Token        string                   `json:"token"`
+	Method       string                   `json:"method"`
+	Refresh      string                   `json:"refresh"`
+	Cadence      string                   `json:"cadence"`
+	Source       string                   `json:"source"`
+	Subreddits   []string                 `json:"subreddits"`
+	AllowNSFW    bool                     `json:"allow_nsfw"`
+	AllowViewers bool                     `json:"allow_viewers"`
+	Confirm      bool                     `json:"confirm"`
+	ConfirmText  string                   `json:"confirm_text"`
+	ClearSecrets []string                 `json:"clear_secrets"`
+	Fields       []config.WidgetFieldSpec `json:"fields"`
+	Options      map[string]any           `json:"options"`
+}
+
+type layoutItemInput struct {
+	ID          string             `json:"id"`
+	Name        string             `json:"name"`
+	Href        string             `json:"href"`
+	Icon        string             `json:"icon"`
+	IconColor   string             `json:"icon_color"`
+	Style       string             `json:"style"`
+	Color       string             `json:"color"`
+	Description string             `json:"description"`
+	Container   string             `json:"container"`
+	Ping        string             `json:"ping"`
+	W           int                `json:"w"`
+	H           int                `json:"h"`
+	X           *int               `json:"x"`
+	Y           *int               `json:"y"`
+	Widget      *layoutWidgetInput `json:"widget"`
+}
+
+type layoutGroupInput struct {
+	ID        string            `json:"id"`
+	Name      string            `json:"name"`
+	Collapsed bool              `json:"collapsed"`
+	W         int               `json:"w"`
+	H         int               `json:"h"`
+	Cols      int               `json:"cols"`
+	Items     []layoutItemInput `json:"items"`
+}
+
+func convertLayoutGroups(in []layoutGroupInput) ([]config.GroupConfig, map[string]map[string]bool, error) {
+	out := make([]config.GroupConfig, len(in))
+	cleared := map[string]map[string]bool{}
+	for gi, g := range in {
+		gc := config.GroupConfig{
+			ID:        g.ID,
+			Name:      g.Name,
+			Collapsed: g.Collapsed,
+			W:         g.W,
+			H:         g.H,
+			Cols:      g.Cols,
+			Items:     make([]config.ItemConfig, len(g.Items)),
+		}
+		for ii, it := range g.Items {
+			ic := config.ItemConfig{
+				ID:          it.ID,
+				Name:        it.Name,
+				Href:        it.Href,
+				Icon:        it.Icon,
+				IconColor:   it.IconColor,
+				Style:       it.Style,
+				Color:       it.Color,
+				Description: it.Description,
+				Container:   it.Container,
+				Ping:        it.Ping,
+				W:           it.W,
+				H:           it.H,
+				X:           it.X,
+				Y:           it.Y,
+			}
+			if it.Widget != nil {
+				w := it.Widget
+				for _, pair := range []struct {
+					field string
+					val   string
+				}{
+					{"api_key", w.APIKey},
+					{"username", w.Username},
+					{"password", w.Password},
+					{"token", w.Token},
+				} {
+					if strings.TrimSpace(pair.val) != "" && !config.IsValidSecretRef(pair.val) {
+						return nil, nil, fmt.Errorf("%s on %q must use ${secret:key} or ${ENV_VAR} reference (never store plaintext credentials in deck.yaml)", pair.field, it.Name)
+					}
+				}
+				if len(w.ClearSecrets) > 0 && it.ID != "" {
+					if cleared[it.ID] == nil {
+						cleared[it.ID] = map[string]bool{}
+					}
+					for _, cf := range w.ClearSecrets {
+						cleared[it.ID][cf] = true
+					}
+				}
+				ic.Widget = &config.WidgetConfig{
+					Type:         w.Type,
+					URL:          w.URL,
+					Socket:       w.Socket,
+					APIKey:       strings.TrimSpace(w.APIKey),
+					Username:     strings.TrimSpace(w.Username),
+					Password:     strings.TrimSpace(w.Password),
+					Token:        strings.TrimSpace(w.Token),
+					Method:       w.Method,
+					Refresh:      w.Refresh,
+					Cadence:      w.Cadence,
+					Source:       w.Source,
+					Subreddits:   w.Subreddits,
+					AllowNSFW:    w.AllowNSFW,
+					AllowViewers: w.AllowViewers,
+					Confirm:      w.Confirm,
+					ConfirmText:  w.ConfirmText,
+					Fields:       w.Fields,
+					Options:      w.Options,
+				}
+			}
+			gc.Items[ii] = ic
+		}
+		out[gi] = gc
+	}
+	return out, cleared, nil
+}
+
 func (s *Server) handleUpdateBoardLayout(w http.ResponseWriter, r *http.Request) {
 	act, snap, b, ok := s.findAuthorizedBoard(r, true)
 	if !ok {
@@ -534,14 +709,19 @@ func (s *Server) handleUpdateBoardLayout(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req struct {
-		Revision string               `json:"revision"`
-		Groups   []config.GroupConfig `json:"groups"`
+		Revision string             `json:"revision"`
+		Groups   []layoutGroupInput `json:"groups"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid layout JSON")
 		return
 	}
-	newSnap, err := s.cfgMgr.ApplyBoardGroups(b.Slug, req.Revision, req.Groups)
+	groups, cleared, err := convertLayoutGroups(req.Groups)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	newSnap, err := s.cfgMgr.ApplyBoardGroupsWithClears(b.Slug, req.Revision, groups, cleared)
 	if err != nil {
 		if errors.Is(err, config.ErrRevisionConflict) {
 			writeErr(w, http.StatusConflict, err.Error())
@@ -556,6 +736,51 @@ func (s *Server) handleUpdateBoardLayout(w http.ResponseWriter, r *http.Request)
 	}
 	s.recordAudit(r, fallback(act.Subject, "editor"), "board.layout.save", b.Slug, "")
 	_ = snap
+	s.sse.Broadcast("config", newSnap.Revision)
+	writeJSON(w, http.StatusOK, map[string]any{"revision": newSnap.Revision})
+}
+
+func (s *Server) handleCreateBoard(w http.ResponseWriter, r *http.Request) {
+	act, snap := s.actorAndConfig(r)
+	if snap == nil || snap.Config == nil {
+		writeErr(w, http.StatusConflict, "Deck not initialized")
+		return
+	}
+	var req struct {
+		Revision   string   `json:"revision"`
+		Slug       string   `json:"slug"`
+		Title      string   `json:"title"`
+		Kiosk      bool     `json:"kiosk"`
+		ViewAccess []string `json:"view_access"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid board payload")
+		return
+	}
+	newSnap, err := s.cfgMgr.CreateBoard(req.Revision, req.Slug, req.Title, req.Kiosk, req.ViewAccess)
+	if err != nil {
+		if errors.Is(err, config.ErrRevisionConflict) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	slug := strings.TrimSpace(strings.ToLower(req.Slug))
+	s.recordAudit(r, fallback(act.Subject, "editor"), "board.create", slug, req.Title)
+	s.sse.Broadcast("config", newSnap.Revision)
+	writeJSON(w, http.StatusCreated, map[string]any{"slug": slug, "revision": newSnap.Revision})
+}
+
+func (s *Server) handleDeleteBoard(w http.ResponseWriter, r *http.Request) {
+	act, _ := s.actorAndConfig(r)
+	slug := r.PathValue("slug")
+	newSnap, err := s.cfgMgr.DeleteBoard("", slug)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.recordAudit(r, fallback(act.Subject, "admin"), "board.delete", slug, "")
 	s.sse.Broadcast("config", newSnap.Revision)
 	writeJSON(w, http.StatusOK, map[string]any{"revision": newSnap.Revision})
 }
@@ -804,8 +1029,224 @@ func (s *Server) handleMemeImage(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleIcon(w http.ResponseWriter, r *http.Request) {
 	b, ct := s.widgets.ResolveIcon(r.Context(), r.PathValue("name"))
 	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	_, _ = w.Write(b)
+}
+
+func (s *Server) handleListIcons(w http.ResponseWriter, _ *http.Request) {
+	list, err := s.widgets.ListCustomIcons()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"icons": list})
+}
+
+func (s *Server) handleUploadIcon(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, widgets.MaxIconUploadBytes+32*1024)
+	if err := r.ParseMultipartForm(widgets.MaxIconUploadBytes + 32*1024); err != nil {
+		writeErr(w, http.StatusBadRequest, "Icon exceeds 512 KB upload limit or invalid multipart payload")
+		return
+	}
+	f, hdr, err := r.FormFile("file")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "file field is required")
+		return
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, widgets.MaxIconUploadBytes+1))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	info, err := s.widgets.SaveCustomIcon(hdr.Filename, raw)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	act, _ := s.actorAndConfig(r)
+	s.recordAudit(r, fallback(act.Subject, "editor"), "icon.upload", info.Name, "")
+	writeJSON(w, http.StatusCreated, info)
+}
+
+func (s *Server) handleDeleteIcon(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if err := s.widgets.DeleteCustomIcon(name); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	act, _ := s.actorAndConfig(r)
+	s.recordAudit(r, fallback(act.Subject, "admin"), "icon.delete", name, "")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleWidgetAction(w http.ResponseWriter, r *http.Request) {
+	act, snap, b, ok := s.findAuthorizedBoard(r, false)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "Board not found")
+		return
+	}
+	if b.Kiosk || act.KioskBoard != "" {
+		writeErr(w, http.StatusForbidden, "Widget actions are disabled in Kiosk mode")
+		return
+	}
+	it := s.findItemInBoard(b, r.PathValue("id"))
+	if it == nil || it.Widget == nil {
+		writeErr(w, http.StatusNotFound, "Widget not found")
+		return
+	}
+	canAct := auth.CanEditBoard(act, snap.Config, b) || it.Widget.AllowViewers
+	if !canAct {
+		writeErr(w, http.StatusForbidden, "Edit access required for this widget action")
+		return
+	}
+	res, err := s.widgets.ExecuteWidgetAction(r.Context(), snap.Config, snap.Secrets, b.Slug, it)
+	if err != nil {
+		s.recordAudit(r, fallback(act.Subject, "viewer"), "widget.action.failed", it.ID, err.Error())
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.recordAudit(r, fallback(act.Subject, "viewer"), "widget.action", b.Slug+"/"+it.ID, it.Widget.Type)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handlePreviewWidget(w http.ResponseWriter, r *http.Request) {
+	snap := s.cfgMgr.Snapshot()
+	if snap == nil || snap.Config == nil {
+		writeErr(w, http.StatusConflict, "Deck not initialized")
+		return
+	}
+	var req struct {
+		Item             layoutItemInput   `json:"item"`
+		EphemeralSecrets map[string]string `json:"ephemeral_secrets"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil || req.Item.Widget == nil {
+		writeErr(w, http.StatusBadRequest, "widget payload is required")
+		return
+	}
+	item := config.ItemConfig{
+		ID:          fallback(req.Item.ID, "preview"),
+		Name:        fallback(req.Item.Name, "Preview"),
+		Href:        req.Item.Href,
+		Ping:        req.Item.Ping,
+		Icon:        req.Item.Icon,
+		IconColor:   req.Item.IconColor,
+		Style:       req.Item.Style,
+		Color:       req.Item.Color,
+		Description: req.Item.Description,
+		Widget: &config.WidgetConfig{
+			Type:         req.Item.Widget.Type,
+			URL:          req.Item.Widget.URL,
+			Socket:       req.Item.Widget.Socket,
+			APIKey:       req.Item.Widget.APIKey,
+			Username:     req.Item.Widget.Username,
+			Password:     req.Item.Widget.Password,
+			Token:        req.Item.Widget.Token,
+			Method:       req.Item.Widget.Method,
+			Refresh:      req.Item.Widget.Refresh,
+			Cadence:      req.Item.Widget.Cadence,
+			Source:       req.Item.Widget.Source,
+			Subreddits:   req.Item.Widget.Subreddits,
+			AllowNSFW:    req.Item.Widget.AllowNSFW,
+			AllowViewers: req.Item.Widget.AllowViewers,
+			Confirm:      req.Item.Widget.Confirm,
+			ConfirmText:  req.Item.Widget.ConfirmText,
+			Fields:       req.Item.Widget.Fields,
+			Options:      req.Item.Widget.Options,
+		},
+	}
+	sec := &config.Secrets{Keys: map[string]string{}}
+	if snap.Secrets != nil {
+		for k, v := range snap.Secrets.Keys {
+			sec.Keys[k] = v
+		}
+	}
+	for k, v := range req.EphemeralSecrets {
+		if k != "" && v != "" {
+			sec.Keys[k] = v
+		}
+	}
+	res := s.widgets.PreviewWidget(r.Context(), snap.Config, sec, &item)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleListPinnedLinks(w http.ResponseWriter, r *http.Request) {
+	_, snap := s.actorAndConfig(r)
+	if snap == nil || snap.Config == nil {
+		writeJSON(w, http.StatusOK, []config.PinnedLinkConfig{})
+		return
+	}
+	if snap.Config.PinnedLinks == nil {
+		writeJSON(w, http.StatusOK, []config.PinnedLinkConfig{})
+		return
+	}
+	writeJSON(w, http.StatusOK, snap.Config.PinnedLinks)
+}
+
+func (s *Server) handleAddPinnedLink(w http.ResponseWriter, r *http.Request) {
+	act, snap := s.actorAndConfig(r)
+	if snap == nil || snap.Config == nil {
+		writeErr(w, http.StatusConflict, "Deck not initialized")
+		return
+	}
+	var req struct {
+		Title string `json:"title"`
+		Href  string `json:"href"`
+		Icon  string `json:"icon"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil || strings.TrimSpace(req.Title) == "" || strings.TrimSpace(req.Href) == "" {
+		writeErr(w, http.StatusBadRequest, "title and href are required")
+		return
+	}
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	link := config.PinnedLinkConfig{
+		ID:    "pl_" + hex.EncodeToString(b),
+		Title: strings.TrimSpace(req.Title),
+		Href:  strings.TrimSpace(req.Href),
+		Icon:  strings.TrimSpace(req.Icon),
+	}
+	next := append(append([]config.PinnedLinkConfig{}, snap.Config.PinnedLinks...), link)
+	newSnap, err := s.cfgMgr.UpdatePinnedLinks(snap.Revision, next)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.recordAudit(r, fallback(act.Subject, "editor"), "pinned.global.add", link.Title, "")
+	s.sse.Broadcast("config", newSnap.Revision)
+	writeJSON(w, http.StatusCreated, link)
+}
+
+func (s *Server) handleDeletePinnedLink(w http.ResponseWriter, r *http.Request) {
+	act, snap := s.actorAndConfig(r)
+	if snap == nil || snap.Config == nil {
+		writeErr(w, http.StatusConflict, "Deck not initialized")
+		return
+	}
+	id := r.PathValue("id")
+	var next []config.PinnedLinkConfig
+	found := false
+	for _, pl := range snap.Config.PinnedLinks {
+		if pl.ID == id {
+			found = true
+			continue
+		}
+		next = append(next, pl)
+	}
+	if !found {
+		writeErr(w, http.StatusNotFound, "Pinned link not found")
+		return
+	}
+	newSnap, err := s.cfgMgr.UpdatePinnedLinks(snap.Revision, next)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.recordAudit(r, fallback(act.Subject, "editor"), "pinned.global.delete", id, "")
+	s.sse.Broadcast("config", newSnap.Revision)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleListMyBookmarks(w http.ResponseWriter, r *http.Request) {
@@ -1046,6 +1487,15 @@ func (s *Server) handleRotateSessions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (s *Server) handleListSecrets(w http.ResponseWriter, _ *http.Request) {
+	keys, err := config.ListSecretKeys(s.cfgMgr.DataDir())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"keys": keys})
+}
+
 func (s *Server) handleSetSecret(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Key   string `json:"key"`
@@ -1063,6 +1513,245 @@ func (s *Server) handleSetSecret(w http.ResponseWriter, r *http.Request) {
 	act, _ := s.actorAndConfig(r)
 	s.recordAudit(r, fallback(act.Subject, "admin"), "secret.set", req.Key, "")
 	writeJSON(w, http.StatusOK, map[string]string{"ref": "${secret:" + req.Key + "}"})
+}
+
+func (s *Server) handleGetOIDC(w http.ResponseWriter, _ *http.Request) {
+	snap := s.cfgMgr.Snapshot()
+	if snap == nil || snap.Config == nil {
+		writeErr(w, http.StatusConflict, "Deck not initialized")
+		return
+	}
+	oc := snap.Config.Auth.OIDC
+	if oc == nil {
+		oc = &config.OIDCConfig{GroupsClaim: "groups"}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"revision":          snap.Revision,
+		"enabled":           oc.Enabled,
+		"display_name":      oc.DisplayName,
+		"issuer":            oc.Issuer,
+		"client_id":         oc.ClientID,
+		"client_secret_ref": oc.ClientSecret,
+		"has_client_secret": strings.TrimSpace(oc.ClientSecret) != "",
+		"redirect_url":      oc.RedirectURL,
+		"groups_claim":      oc.GroupsClaim,
+		"allowed_groups":    oc.AllowedGroups,
+		"admin_groups":      oc.AdminGroups,
+		"editor_groups":     oc.EditorGroups,
+		"ca_bundle":         oc.CABundlePath,
+		"auto_redirect":     oc.AutoRedirect,
+		"hide_local":        oc.HideLocal,
+	})
+}
+
+func (s *Server) handlePutOIDC(w http.ResponseWriter, r *http.Request) {
+	act, snap := s.actorAndConfig(r)
+	if snap == nil || snap.Config == nil {
+		writeErr(w, http.StatusConflict, "Deck not initialized")
+		return
+	}
+	var req struct {
+		Revision          string   `json:"revision"`
+		Enabled           bool     `json:"enabled"`
+		DisplayName       string   `json:"display_name"`
+		Issuer            string   `json:"issuer"`
+		ClientID          string   `json:"client_id"`
+		ClientSecretRef   string   `json:"client_secret_ref"`
+		ClearClientSecret bool     `json:"clear_client_secret"`
+		RedirectURL       string   `json:"redirect_url"`
+		GroupsClaim       string   `json:"groups_claim"`
+		AllowedGroups     []string `json:"allowed_groups"`
+		AdminGroups       []string `json:"admin_groups"`
+		EditorGroups      []string `json:"editor_groups"`
+		CABundle          string   `json:"ca_bundle"`
+		AutoRedirect      bool     `json:"auto_redirect"`
+		HideLocal         bool     `json:"hide_local"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid OIDC payload")
+		return
+	}
+	if req.Enabled && (strings.TrimSpace(req.Issuer) == "" || strings.TrimSpace(req.ClientID) == "") {
+		writeErr(w, http.StatusBadRequest, "Issuer URL and Client ID are required when OIDC is enabled")
+		return
+	}
+	if req.HideLocal && (!req.Enabled || strings.TrimSpace(req.Issuer) == "" || strings.TrimSpace(req.ClientID) == "") {
+		writeErr(w, http.StatusBadRequest, "Cannot hide local login unless OIDC is enabled with valid Issuer and Client ID")
+		return
+	}
+	secretRef := strings.TrimSpace(req.ClientSecretRef)
+	if secretRef != "" && !config.IsValidSecretRef(secretRef) {
+		writeErr(w, http.StatusBadRequest, "client_secret_ref must use ${secret:key} or ${ENV_VAR}")
+		return
+	}
+	if secretRef == "" && !req.ClearClientSecret && snap.Config.Auth.OIDC != nil {
+		secretRef = snap.Config.Auth.OIDC.ClientSecret
+	}
+	oc := &config.OIDCConfig{
+		Enabled:       req.Enabled,
+		DisplayName:   strings.TrimSpace(req.DisplayName),
+		Issuer:        strings.TrimSpace(req.Issuer),
+		ClientID:      strings.TrimSpace(req.ClientID),
+		ClientSecret:  secretRef,
+		RedirectURL:   strings.TrimSpace(req.RedirectURL),
+		GroupsClaim:   fallback(req.GroupsClaim, "groups"),
+		AllowedGroups: req.AllowedGroups,
+		AdminGroups:   req.AdminGroups,
+		EditorGroups:  req.EditorGroups,
+		CABundlePath:  strings.TrimSpace(req.CABundle),
+		AutoRedirect:  req.AutoRedirect,
+		HideLocal:     req.HideLocal,
+	}
+	newSnap, err := s.cfgMgr.UpdateOIDC(req.Revision, oc)
+	if err != nil {
+		if errors.Is(err, config.ErrRevisionConflict) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.oidc.Invalidate()
+	s.recordAudit(r, fallback(act.Subject, "admin"), "auth.oidc.save", oc.Issuer, "")
+	s.sse.Broadcast("config", newSnap.Revision)
+	writeJSON(w, http.StatusOK, map[string]any{"revision": newSnap.Revision, "enabled": oc.Enabled})
+}
+
+func (s *Server) handleTestOIDC(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Issuer   string `json:"issuer"`
+		CABundle string `json:"ca_bundle"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	meta, err := auth.TestDiscovery(r.Context(), &config.OIDCConfig{
+		Issuer:       strings.TrimSpace(req.Issuer),
+		CABundlePath: strings.TrimSpace(req.CABundle),
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "discovery": meta})
+}
+
+func (s *Server) handleGetHomeAssistant(w http.ResponseWriter, _ *http.Request) {
+	snap := s.cfgMgr.Snapshot()
+	if snap == nil || snap.Config == nil {
+		writeErr(w, http.StatusConflict, "Deck not initialized")
+		return
+	}
+	ha := snap.Config.Integrations.HomeAssistant
+	if ha == nil {
+		ha = &config.HomeAssistantConfig{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"revision":   snap.Revision,
+		"url":        ha.URL,
+		"token_ref":  ha.Token,
+		"has_token":  strings.TrimSpace(ha.Token) != "",
+		"ca_bundle":  ha.CABundlePath,
+	})
+}
+
+func (s *Server) handlePutHomeAssistant(w http.ResponseWriter, r *http.Request) {
+	act, snap := s.actorAndConfig(r)
+	if snap == nil || snap.Config == nil {
+		writeErr(w, http.StatusConflict, "Deck not initialized")
+		return
+	}
+	var req struct {
+		Revision   string `json:"revision"`
+		URL        string `json:"url"`
+		TokenRef   string `json:"token_ref"`
+		ClearToken bool   `json:"clear_token"`
+		CABundle   string `json:"ca_bundle"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid Home Assistant payload")
+		return
+	}
+	tokRef := strings.TrimSpace(req.TokenRef)
+	if tokRef != "" && !config.IsValidSecretRef(tokRef) {
+		writeErr(w, http.StatusBadRequest, "token_ref must use ${secret:key} or ${ENV_VAR}")
+		return
+	}
+	if tokRef == "" && !req.ClearToken && snap.Config.Integrations.HomeAssistant != nil {
+		tokRef = snap.Config.Integrations.HomeAssistant.Token
+	}
+	var ha *config.HomeAssistantConfig
+	if strings.TrimSpace(req.URL) != "" || tokRef != "" {
+		ha = &config.HomeAssistantConfig{
+			URL:          strings.TrimSpace(req.URL),
+			Token:        tokRef,
+			CABundlePath: strings.TrimSpace(req.CABundle),
+		}
+	}
+	newSnap, err := s.cfgMgr.UpdateHomeAssistant(req.Revision, ha)
+	if err != nil {
+		if errors.Is(err, config.ErrRevisionConflict) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.recordAudit(r, fallback(act.Subject, "admin"), "integration.ha.save", req.URL, "")
+	s.sse.Broadcast("config", newSnap.Revision)
+	writeJSON(w, http.StatusOK, map[string]any{"revision": newSnap.Revision})
+}
+
+func (s *Server) handleTestHomeAssistant(w http.ResponseWriter, r *http.Request) {
+	snap := s.cfgMgr.Snapshot()
+	if snap == nil {
+		writeErr(w, http.StatusConflict, "Deck not initialized")
+		return
+	}
+	var req struct {
+		URL            string `json:"url"`
+		TokenRef       string `json:"token_ref"`
+		EphemeralToken string `json:"ephemeral_token"`
+		CABundle       string `json:"ca_bundle"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	tokRef := strings.TrimSpace(req.TokenRef)
+	if tokRef == "" && snap.Config != nil && snap.Config.Integrations.HomeAssistant != nil {
+		tokRef = snap.Config.Integrations.HomeAssistant.Token
+	}
+	sec := snap.Secrets
+	if strings.TrimSpace(req.EphemeralToken) != "" {
+		sec = &config.Secrets{Keys: map[string]string{"_ha_test": strings.TrimSpace(req.EphemeralToken)}}
+		tokRef = "${secret:_ha_test}"
+	}
+	res, err := s.widgets.TestHomeAssistant(r.Context(), &config.HomeAssistantConfig{
+		URL:          strings.TrimSpace(req.URL),
+		Token:        tokRef,
+		CABundlePath: strings.TrimSpace(req.CABundle),
+	}, sec)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleListHomeAssistantEntities(w http.ResponseWriter, r *http.Request) {
+	snap := s.cfgMgr.Snapshot()
+	if snap == nil || snap.Config == nil {
+		writeErr(w, http.StatusConflict, "Deck not initialized")
+		return
+	}
+	list, err := s.widgets.ListHomeAssistantEntities(r.Context(), snap.Config, snap.Secrets)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entities": list})
 }
 
 func (s *Server) handleGetAudit(w http.ResponseWriter, r *http.Request) {

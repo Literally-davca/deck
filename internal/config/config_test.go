@@ -120,3 +120,37 @@ func TestIncludeExpansionAndTraversalBlocked(t *testing.T) {
 		t.Fatal("expected last good snapshot preserved with LastError")
 	}
 }
+
+func TestSingleToMultiBoardMigrationAnd2DGroupValidation(t *testing.T) {
+	dir := t.TempDir()
+	initial := "version: 1\ntitle: Lab\ngroups:\n  - name: Core\n    w: 6\n    h: 2\n    items:\n      - id: gw\n        name: Gateway\n        w: 3\n        h: 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "deck.yaml"), []byte(initial), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(dir)
+	snap, err := mgr.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	// Create second board "family" -> must migrate legacy groups into boards.main without data loss.
+	snap2, err := mgr.CreateBoard(snap.Revision, "family", "Family", false, []string{"public"})
+	if err != nil {
+		t.Fatalf("CreateBoard: %v", err)
+	}
+	if snap2.Config.Boards["main"] == nil || snap2.Config.Boards["family"] == nil {
+		t.Fatalf("expected both main and family boards, got %+v", snap2.Config.Boards)
+	}
+	if len(snap2.Config.Boards["main"].Groups) != 1 || snap2.Config.Boards["main"].Groups[0].W != 6 || snap2.Config.Boards["main"].Groups[0].H != 2 {
+		t.Fatalf("expected migrated main group 6x2, got %+v", snap2.Config.Boards["main"].Groups)
+	}
+
+	// ListSecretKeys returns names only.
+	if err := SetSecretKey(dir, "ha_tok", "super-secret"); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := ListSecretKeys(dir)
+	if err != nil || len(keys) != 1 || keys[0] != "ha_tok" {
+		t.Fatalf("ListSecretKeys got %v err=%v", keys, err)
+	}
+}

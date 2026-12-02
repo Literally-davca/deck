@@ -51,7 +51,7 @@
 <div class="setup-wrap">
   <form class="card setup-card" onsubmit={submitSetup}>
     <div class="setup-head">
-      <span class="logo-mark">D</span>
+      <img src="/favicon.svg" alt="" width="36" height="36" style="border-radius:9px;display:block;flex-shrink:0;" />
       <div>
         <h1>Welcome to Deck</h1>
         <p>Fast, RAM-friendly service dashboard with lossless YAML + Drag & Drop.</p>
@@ -96,8 +96,8 @@
     {/if}
 
     <div class="field">
-      <div style="display:flex;justify-content:space-between;align-items:center;">
-        <span>Visual Preset (Live Preview)</span>
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <span>Visual Preset & Interactive Live Preview</span>
         <div class="mode-pills">
           {#each ["dark", "light", "system"] as m}
             <button type="button" class="btn btn-ghost" class:active-mode={mode === m} onclick={() => (mode = m as "dark" | "light" | "system")}>{m}</button>
@@ -105,22 +105,70 @@
         </div>
       </div>
 
-      <div class="preview-grid">
+      <div class="preset-cards">
         {#each [
-          { id: "calm", name: "Calm", desc: "Solid surfaces, 1px ring, 12px air" },
-          { id: "dense", name: "Dense", desc: "Glance-style high density, 8px gap" },
-          { id: "backdrop", name: "Backdrop", desc: "Wallpaper-first translucent cards" },
+          { id: "calm", name: "Calm", desc: "Solid surfaces, 1px ring, generous 12px spacing" },
+          { id: "dense", name: "Dense", desc: "High-density Glance spacing (8px gaps, 48px tiles)" },
+          { id: "backdrop", name: "Backdrop", desc: "Wallpaper-first translucent frosted-glass tiles" },
         ] as p}
           <button type="button" class="card preview-card" class:selected={preset === p.id} onclick={() => (preset = p.id as "calm" | "dense" | "backdrop")}>
-            <div class="mini-board" data-preset={p.id}>
-              <div class="mini-tile"></div>
-              <div class="mini-tile"></div>
-              <div class="mini-tile wide"></div>
-            </div>
             <strong>{p.name}</strong>
             <small>{p.desc}</small>
           </button>
         {/each}
+      </div>
+
+      <!-- Realistic Mock Dashboard Preview -->
+      <div class="live-stage" class:wallpaper={preset === "backdrop"} data-preset={preset}>
+        <div class="stage-bar">
+          <div style="display:flex;align-items:center;gap:6px;">
+            <img src="/favicon.svg" alt="" width="20" height="20" style="border-radius:5px;display:block;" />
+            <strong>{title || "Deck"}</strong>
+          </div>
+          <span class="mini-search">Quick launch... /</span>
+        </div>
+
+        <div class="stage-grid">
+          <div class="card mock-tile">
+            <div class="mk-head">
+              <span class="mk-ic" style="background:rgba(44,197,192,0.18);color:var(--compass-text);">PI</span>
+              <div><strong>Pi-hole</strong><small>DNS Sinkhole</small></div>
+            </div>
+            <div class="mk-stats">
+              <div><span>Queries</span><strong class="mono">14.2k</strong></div>
+              <div><span>Blocked</span><strong class="mono">23%</strong></div>
+            </div>
+          </div>
+
+          <div class="card mock-tile">
+            <div class="mk-head">
+              <span class="mk-ic" style="background:rgba(76,195,138,0.18);color:var(--afloat);">SY</span>
+              <div><strong>Host System</strong><small>Linux Server</small></div>
+            </div>
+            <div class="mk-stats">
+              <div><span>CPU</span><strong class="mono">12%</strong></div>
+              <div><span>RAM</span><strong class="mono">41%</strong></div>
+            </div>
+          </div>
+
+          <div class="card mock-tile mk-ha">
+            <div class="mk-head">
+              <span class="mk-ic" style="background:rgba(65,189,245,0.2);color:#41BDF5;">💡</span>
+              <div><strong>Living Room</strong><small class="mono">on · 80%</small></div>
+            </div>
+            <span class="mk-pill">ON</span>
+          </div>
+
+          <div class="card mock-tile">
+            <div class="mk-head">
+              <span class="mk-ic" style="background:rgba(167,139,250,0.2);color:#A78BFA;">JF</span>
+              <div><strong>Jellyfin</strong><small>2 active streams</small></div>
+            </div>
+            <div class="mk-stats">
+              <div><span>Version</span><strong class="mono">10.10</strong></div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -145,7 +193,7 @@
   }
   .setup-card {
     width: 100%;
-    max-width: 680px;
+    max-width: 780px;
     padding: 24px;
     display: flex;
     flex-direction: column;
@@ -165,18 +213,6 @@
     color: var(--haze);
     font-size: 13px;
   }
-  .logo-mark {
-    width: 36px;
-    height: 36px;
-    border-radius: 8px;
-    background: var(--compass);
-    color: var(--compass-ink);
-    display: grid;
-    place-items: center;
-    font-weight: 600;
-    font-size: 18px;
-    flex-shrink: 0;
-  }
   .field {
     display: flex;
     flex-direction: column;
@@ -184,9 +220,9 @@
     font-size: 13px;
   }
   .opt-grid,
-  .preview-grid {
+  .preset-cards {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
     gap: 10px;
   }
   .opt-btn,
@@ -207,27 +243,101 @@
   .selected {
     box-shadow: 0 0 0 2px var(--compass), var(--compass-wash) 0 0 0 5px !important;
   }
-  .mini-board {
-    height: 54px;
-    border-radius: 8px;
-    background: var(--deep-water);
-    padding: 6px;
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 4px;
-    margin-bottom: 6px;
-  }
-  .mini-board[data-preset="dense"] {
-    gap: 2px;
-    padding: 4px;
-  }
-  .mini-tile {
-    background: var(--pier);
-    border-radius: 4px;
+  .live-stage {
+    border-radius: 12px;
     border: 1px solid var(--rope-strong);
+    background: var(--well);
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
   }
-  .mini-tile.wide {
-    grid-column: span 2;
+  .live-stage.wallpaper {
+    background:
+      radial-gradient(circle at 18% 20%, rgba(44, 197, 192, 0.28), transparent 48%),
+      radial-gradient(circle at 82% 75%, rgba(77, 163, 255, 0.24), transparent 52%),
+      var(--well);
+  }
+  .stage-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 12px;
+  }
+  .mini-search {
+    font-size: 11px;
+    color: var(--haze);
+    background: var(--pier);
+    border: 1px solid var(--rope-strong);
+    border-radius: 6px;
+    padding: 3px 10px;
+  }
+  .stage-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: var(--grid-gap);
+  }
+  .mock-tile {
+    padding: var(--card-pad-y) var(--card-pad-x);
+    min-height: var(--tile-height);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .mock-tile.mk-ha {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    background: color-mix(in srgb, #41bdf5 14%, var(--card-bg));
+  }
+  .mk-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .mk-head div {
+    display: flex;
+    flex-direction: column;
+  }
+  .mk-head strong {
+    font-size: 12px;
+  }
+  .mk-head small {
+    font-size: 10px;
+    color: var(--haze);
+  }
+  .mk-ic {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    display: grid;
+    place-items: center;
+    font-size: 11px;
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+  .mk-stats {
+    display: flex;
+    gap: 14px;
+  }
+  .mk-stats div {
+    display: flex;
+    flex-direction: column;
+  }
+  .mk-stats span {
+    font-size: 10px;
+    color: var(--haze);
+  }
+  .mk-stats strong {
+    font-size: 13px;
+  }
+  .mk-pill {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: #41bdf5;
+    color: #062424;
   }
   .mode-pills .active-mode {
     color: var(--compass-text);

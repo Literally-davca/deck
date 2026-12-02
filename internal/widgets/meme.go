@@ -3,6 +3,7 @@ package widgets
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -114,6 +115,20 @@ func (m *MemeService) Next(ctx context.Context, boardSlug, itemID string, w *con
 	m.mu.Unlock()
 
 	return m.GetActive(ctx, boardSlug, itemID, w, true), false
+}
+
+// PreviewMeme fetches one meme for Widget Studio live preview without persisting state,
+// returning an inline data URI for instant rendering prior to saving.
+func (m *MemeService) PreviewMeme(ctx context.Context, w *config.WidgetConfig) CacheResult {
+	bucket := cadenceBucketKey(w.Cadence, time.Now())
+	entry, err := m.fetchCandidate(ctx, "_preview", "draft", w, bucket)
+	if err != nil {
+		return CacheResult{Error: err.Error(), FetchedAt: time.Now()}
+	}
+	if len(entry.ImageData) > 0 && entry.MimeType != "" {
+		entry.ImageURL = "data:" + entry.MimeType + ";base64," + base64.StdEncoding.EncodeToString(entry.ImageData)
+	}
+	return CacheResult{Data: entry, FetchedAt: entry.FetchedAt}
 }
 
 // ActiveImage returns the cached image bytes and MIME type for safe server-side delivery.

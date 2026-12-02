@@ -254,9 +254,163 @@ func (m *Manager) UpdateAuth(baseRev string, auth AuthConfig) (*Snapshot, error)
 	})
 }
 
+// UpdateOIDC mutates auth.oidc in deck.yaml via AST preserving comments and other auth settings.
+func (m *Manager) UpdateOIDC(baseRev string, oc *OIDCConfig) (*Snapshot, error) {
+	return m.mutateFile(m.MainPath(), baseRev, func(root *yaml.Node) error {
+		authNode := ensureMapValue(root, "auth")
+		if oc == nil {
+			deleteMapKey(authNode, "oidc")
+			return nil
+		}
+		b, err := yaml.Marshal(oc)
+		if err != nil {
+			return err
+		}
+		var oDoc yaml.Node
+		if err := yaml.Unmarshal(b, &oDoc); err != nil || len(oDoc.Content) == 0 {
+			return err
+		}
+		setMapValue(authNode, "oidc", oDoc.Content[0])
+		return nil
+	})
+}
+
+// UpdateHomeAssistant mutates integrations.home_assistant in deck.yaml via AST preserving comments.
+func (m *Manager) UpdateHomeAssistant(baseRev string, ha *HomeAssistantConfig) (*Snapshot, error) {
+	return m.mutateFile(m.MainPath(), baseRev, func(root *yaml.Node) error {
+		intNode := ensureMapValue(root, "integrations")
+		if ha == nil || (strings.TrimSpace(ha.URL) == "" && strings.TrimSpace(ha.Token) == "") {
+			deleteMapKey(intNode, "home_assistant")
+			return nil
+		}
+		b, err := yaml.Marshal(ha)
+		if err != nil {
+			return err
+		}
+		var hDoc yaml.Node
+		if err := yaml.Unmarshal(b, &hDoc); err != nil || len(hDoc.Content) == 0 {
+			return err
+		}
+		setMapValue(intNode, "home_assistant", hDoc.Content[0])
+		return nil
+	})
+}
+
+// UpdatePinnedLinks mutates top-level pinned_links in deck.yaml via AST preserving comments.
+func (m *Manager) UpdatePinnedLinks(baseRev string, links []PinnedLinkConfig) (*Snapshot, error) {
+	return m.mutateFile(m.MainPath(), baseRev, func(root *yaml.Node) error {
+		if len(links) == 0 {
+			deleteMapKey(root, "pinned_links")
+			return nil
+		}
+		b, err := yaml.Marshal(links)
+		if err != nil {
+			return err
+		}
+		var pDoc yaml.Node
+		if err := yaml.Unmarshal(b, &pDoc); err != nil || len(pDoc.Content) == 0 {
+			return err
+		}
+		setMapValue(root, "pinned_links", pDoc.Content[0])
+		return nil
+	})
+}
+
+// CreateBoard adds a new named board to deck.yaml via AST, safely migrating single-board top-level
+// groups into boards.main when transitioning to multi-board mode.
+func (m *Manager) CreateBoard(baseRev, slug, title string, kiosk bool, viewAccess []string) (*Snapshot, error) {
+	slug = strings.TrimSpace(strings.ToLower(slug))
+	if !validSlugRe.MatchString(slug) {
+		return nil, fmt.Errorf("invalid board slug %q (must match ^[a-z0-9-]+$)", slug)
+	}
+	snap := m.Snapshot()
+	if snap == nil || snap.Config == nil {
+		return nil, ErrUninitialized
+	}
+	if _, exists := snap.Config.Boards[slug]; exists {
+		return nil, fmt.Errorf("board %q already exists", slug)
+	}
+	if strings.TrimSpace(title) == "" {
+		title = slug
+	}
+
+	return m.mutateFile(m.MainPath(), baseRev, func(root *yaml.Node) error {
+		boardsNode := ensureMapValue(root, "boards")
+		// Migrate legacy single-board top-level groups into boards.main so no tiles are lost.
+		if len(snap.Config.Boards) == 0 {
+			if legacyGroups := findMapValue(root, "groups"); legacyGroups != nil {
+				mainSpec := &BoardSpec{Title: fallbackStr(snap.Config.Title, "Main")}
+				mb, err := yaml.Marshal(mainSpec)
+				if err != nil {
+					return err
+				}
+				var mDoc yaml.Node
+				if err := yaml.Unmarshal(mb, &mDoc); err != nil || len(mDoc.Content) == 0 {
+					return err
+				}
+				setMapValue(mDoc.Content[0], "groups", legacyGroups)
+				setMapValue(boardsNode, "main", mDoc.Content[0])
+				deleteMapKey(root, "groups")
+				if slug == "main" {
+					return fmt.Errorf("board %q already exists", slug)
+				}
+			}
+		}
+
+		newSpec := BoardSpec{
+			Title: title,
+			Kiosk: kiosk,
+			Access: BoardAccess{
+				View: viewAccess,
+			},
+			Groups: []GroupConfig{{Name: "Services", Items: []ItemConfig{}}},
+		}
+		nb, err := yaml.Marshal(newSpec)
+		if err != nil {
+			return err
+		}
+		var nDoc yaml.Node
+		if err := yaml.Unmarshal(nb, &nDoc); err != nil || len(nDoc.Content) == 0 {
+			return err
+		}
+		setMapValue(boardsNode, slug, nDoc.Content[0])
+		return nil
+	})
+}
+
+// DeleteBoard removes a named board from deck.yaml, refusing to delete the last remaining board.
+func (m *Manager) DeleteBoard(baseRev, slug string) (*Snapshot, error) {
+	snap := m.Snapshot()
+	if snap == nil || snap.Config == nil {
+		return nil, ErrUninitialized
+	}
+	if len(snap.Config.Boards) <= 1 {
+		return nil, errors.New("cannot delete the last remaining board")
+	}
+	if snap.Config.Boards[slug] == nil {
+		return nil, fmt.Errorf("board %q not found", slug)
+	}
+	return m.mutateFile(m.MainPath(), baseRev, func(root *yaml.Node) error {
+		boardsNode := findMapValue(root, "boards")
+		if boardsNode == nil {
+			return fmt.Errorf("board %q not found", slug)
+		}
+		deleteMapKey(boardsNode, slug)
+		if defNode := findMapValue(root, "default_board"); defNode != nil && defNode.Value == slug {
+			deleteMapKey(root, "default_board")
+		}
+		return nil
+	})
+}
+
 // ApplyBoardGroups updates a board's groups in its owning YAML file (main deck.yaml or !include: target)
 // via yaml.Node AST mutation, preserving comments and non-layout fields on each item.
 func (m *Manager) ApplyBoardGroups(boardSlug, baseRev string, groups []GroupConfig) (*Snapshot, error) {
+	return m.ApplyBoardGroupsWithClears(boardSlug, baseRev, groups, nil)
+}
+
+// ApplyBoardGroupsWithClears updates a board's groups while honoring explicitly cleared widget secret fields.
+func (m *Manager) ApplyBoardGroupsWithClears(boardSlug, baseRev string, groups []GroupConfig, clearedSecrets map[string]map[string]bool) (*Snapshot, error) {
 	snap := m.Snapshot()
 	if snap == nil || snap.Config == nil {
 		return nil, ErrUninitialized
@@ -283,7 +437,7 @@ func (m *Manager) ApplyBoardGroups(boardSlug, baseRev string, groups []GroupConf
 			if isIncludeBoard {
 				// Preserve existing AST comments on matching items if present.
 				if old := findMapValue(root, "groups"); old != nil {
-					preserveGroupItemMetadata(old, newGroupsNode)
+					preserveGroupItemMetadata(old, newGroupsNode, clearedSecrets)
 				}
 				setMapValue(root, "groups", newGroupsNode)
 				return nil
@@ -291,7 +445,7 @@ func (m *Manager) ApplyBoardGroups(boardSlug, baseRev string, groups []GroupConf
 			boards := ensureMapValue(root, "boards")
 			bNode := ensureMapValue(boards, boardSlug)
 			if old := findMapValue(bNode, "groups"); old != nil {
-				preserveGroupItemMetadata(old, newGroupsNode)
+				preserveGroupItemMetadata(old, newGroupsNode, clearedSecrets)
 			}
 			setMapValue(bNode, "groups", newGroupsNode)
 			return nil
@@ -301,14 +455,14 @@ func (m *Manager) ApplyBoardGroups(boardSlug, baseRev string, groups []GroupConf
 			boards := ensureMapValue(root, "boards")
 			bNode := ensureMapValue(boards, boardSlug)
 			if old := findMapValue(bNode, "groups"); old != nil {
-				preserveGroupItemMetadata(old, newGroupsNode)
+				preserveGroupItemMetadata(old, newGroupsNode, clearedSecrets)
 			}
 			setMapValue(bNode, "groups", newGroupsNode)
 			return nil
 		}
 
 		if old := findMapValue(root, "groups"); old != nil {
-			preserveGroupItemMetadata(old, newGroupsNode)
+			preserveGroupItemMetadata(old, newGroupsNode, clearedSecrets)
 		}
 		setMapValue(root, "groups", newGroupsNode)
 		return nil
@@ -454,7 +608,7 @@ func (m *Manager) mutateFile(targetFile, baseRev string, fn func(root *yaml.Node
 
 // preserveGroupItemMetadata carries over AST comments and raw secret placeholder scalars
 // (e.g. ${ENV_VAR}, ${secret:key}) when groups/items are re-ordered or resized from the UI.
-func preserveGroupItemMetadata(oldGroups, newGroups *yaml.Node) {
+func preserveGroupItemMetadata(oldGroups, newGroups *yaml.Node, cleared map[string]map[string]bool) {
 	if oldGroups.Kind != yaml.SequenceNode || newGroups.Kind != yaml.SequenceNode {
 		return
 	}
@@ -487,10 +641,19 @@ func preserveGroupItemMetadata(oldGroups, newGroups *yaml.Node) {
 			if it.LineComment == "" {
 				it.LineComment = oldIt.LineComment
 			}
-			// Preserve secret/env placeholder widget fields that clean/UI payloads intentionally omitted.
+			// Preserve secret/env placeholder widget fields that clean/UI payloads intentionally omitted,
+			// unless the caller explicitly cleared that field for this item.
+			idNode := findMapValue(it, "id")
+			itemClearKey := ""
+			if idNode != nil {
+				itemClearKey = idNode.Value
+			}
 			if oldW := findMapValue(oldIt, "widget"); oldW != nil {
 				if newW := findMapValue(it, "widget"); newW != nil {
 					for _, secretField := range []string{"api_key", "username", "password", "token", "headers"} {
+						if cleared != nil && itemClearKey != "" && cleared[itemClearKey][secretField] {
+							continue
+						}
 						if ov := findMapValue(oldW, secretField); ov != nil && findMapValue(newW, secretField) == nil {
 							setMapValue(newW, secretField, ov)
 						}
@@ -656,6 +819,18 @@ func setMapValue(mapping *yaml.Node, key string, val *yaml.Node) {
 		}
 	}
 	mapping.Content = append(mapping.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: key}, val)
+}
+
+func deleteMapKey(mapping *yaml.Node, key string) {
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		return
+	}
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		if mapping.Content[i].Value == key {
+			mapping.Content = append(mapping.Content[:i], mapping.Content[i+2:]...)
+			return
+		}
+	}
 }
 
 func toParseError(file string, err error) *ParseError {

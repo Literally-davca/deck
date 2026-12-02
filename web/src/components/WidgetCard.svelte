@@ -1,24 +1,50 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { api, type ItemConfig } from "../lib/api";
 
   interface Props {
     boardSlug: string;
     item: ItemConfig;
     kiosk?: boolean;
+    canEdit?: boolean;
+    groupCols?: number;
+    previewMode?: boolean;
+    previewData?: Record<string, unknown> | null;
+    previewLoading?: boolean;
+    previewError?: string;
   }
 
-  let { boardSlug, item, kiosk = false }: Props = $props();
+  let {
+    boardSlug,
+    item,
+    kiosk = false,
+    canEdit = false,
+    groupCols = 12,
+    previewMode = false,
+    previewData = null,
+    previewLoading = false,
+    previewError = "",
+  }: Props = $props();
 
   let loading = $state(false);
   let stale = $state(false);
   let errorMsg = $state("");
   let data = $state<Record<string, unknown> | null>(null);
   let lightboxOpen = $state(false);
+  let iframeLightbox = $state(false);
   let memeCooldown = $state(false);
   let searchQuery = $state("");
 
+  let actionBusy = $state(false);
+  let actionFeedback = $state<{ ok: boolean; msg: string } | null>(null);
+  let confirmOpen = $state(false);
+
+  const effectiveData = $derived((previewMode ? previewData : data) as Record<string, any> | null);
+  const effectiveLoading = $derived(previewMode ? previewLoading : loading);
+  const effectiveError = $derived(previewMode ? previewError : errorMsg);
+
   async function loadWidget(refresh = false) {
-    if (!item.widget) return;
+    if (previewMode || !item.widget) return;
     loading = true;
     errorMsg = "";
     try {
@@ -41,7 +67,7 @@
   }
 
   async function nextMeme() {
-    if (memeCooldown) return;
+    if (previewMode || memeCooldown) return;
     memeCooldown = true;
     try {
       const res = await api<{ data?: Record<string, unknown>; error?: string }>(
@@ -58,37 +84,108 @@
     }
   }
 
+  function requestTriggerAction() {
+    if (kiosk || actionBusy) return;
+    if (item.widget?.confirm) {
+      confirmOpen = true;
+      return;
+    }
+    executeAction();
+  }
+
+  async function executeAction() {
+    confirmOpen = false;
+    if (previewMode) {
+      actionFeedback = { ok: true, msg: "Preview action simulated" };
+      setTimeout(() => (actionFeedback = null), 2000);
+      return;
+    }
+    actionBusy = true;
+    actionFeedback = null;
+    try {
+      const res = await api<{ ok: boolean; message?: string; action?: string; data?: Record<string, unknown> }>(
+        `/api/boards/${encodeURIComponent(boardSlug)}/widgets/${encodeURIComponent(item.id)}/action`,
+        { method: "POST" }
+      );
+      if (res.data) {
+        data = res.data;
+      }
+      actionFeedback = { ok: true, msg: res.message || res.action || "Done" };
+    } catch (e) {
+      actionFeedback = { ok: false, msg: e instanceof Error ? e.message : "Action failed" };
+    } finally {
+      actionBusy = false;
+      setTimeout(() => (actionFeedback = null), 3500);
+    }
+  }
+
   $effect(() => {
+    if (previewMode) return;
     if (item.widget) {
-      loadWidget(false);
+      untrack(() => loadWidget(false));
     }
   });
 
   function handleWindowKey(ev: KeyboardEvent) {
-    if (ev.key === "Escape" && lightboxOpen) {
+    if (ev.key === "Escape") {
       lightboxOpen = false;
+      iframeLightbox = false;
+      confirmOpen = false;
     }
   }
 
   function submitWebSearch(ev: Event) {
     ev.preventDefault();
-    const engine = typeof data?.engine === "string" ? data.engine : "https://duckduckgo.com/?q=";
+    const engine = typeof effectiveData?.engine === "string" ? effectiveData.engine : "https://duckduckgo.com/?q=";
     if (searchQuery.trim()) {
       window.open(engine + encodeURIComponent(searchQuery.trim()), "_blank", "noopener,noreferrer");
     }
   }
+
+  const colSpan = $derived(Math.max(1, Math.min(groupCols, item.w || 3)));
+  const rowSpan = $derived(Math.max(1, Math.min(6, item.h || 1)));
+  const isButtonStyle = $derived(item.style === "button");
+  const isActiveState = $derived(Boolean(effectiveData?.active));
+  const tileAccent = $derived(item.color || item.icon_color || "");
+  const canInvokeWidgetAction = $derived(
+    !kiosk &&
+      (canEdit || Boolean(item.widget?.allow_viewers)) &&
+      ((item.widget?.type === "action") ||
+        (item.widget?.type === "home-assistant" &&
+          String(effectiveData?.tap_action || item.widget?.options?.tap_action || "") !== "none" &&
+          String(effectiveData?.tap_action || item.widget?.options?.tap_action || "") !== ""))
+  );
 </script>
 
 <svelte:window onkeydown={handleWindowKey} />
 
-<article class="card tile" style={`grid-column: span ${Math.max(1, Math.min(12, item.w || 3))};`}>
+<article
+  class="card tile"
+  class:ha-button-tile={isButtonStyle}
+  class:ha-active={isButtonStyle && isActiveState}
+  style={`grid-column: span ${colSpan}; grid-row: span ${rowSpan};${tileAccent ? ` --tile-accent: ${tileAccent};` : ""}`}
+>
   <div class="tile-head">
     <div class="tile-title-wrap">
-      {#if item.icon}
-        <img class="tile-icon" src={`/api/icons/${encodeURIComponent(item.icon)}`} alt="" width="28" height="28" loading="lazy" />
-      {:else}
-        <span class="tile-mono-icon" aria-hidden="true">{item.name.slice(0, 2).toUpperCase()}</span>
-      {/if}
+      <div
+        class="icon-frame"
+        class:tinted={Boolean(item.icon_color || (isButtonStyle && isActiveState))}
+        style={item.icon_color ? `--ic-color:${item.icon_color};` : ""}
+      >
+        {#if item.icon?.startsWith("emoji:")}
+          <span class="tile-emoji" aria-hidden="true">{item.icon.slice(6)}</span>
+        {:else if item.icon?.startsWith("mdi:") && (item.icon_color || isButtonStyle)}
+          <span
+            class="tile-mdi-mask"
+            style={`background-color:${item.icon_color || (isActiveState ? "var(--compass)" : "var(--foam)")}; -webkit-mask-image:url(/api/icons/${encodeURIComponent(item.icon)}); mask-image:url(/api/icons/${encodeURIComponent(item.icon)});`}
+            aria-hidden="true"
+          ></span>
+        {:else if item.icon}
+          <img class="tile-icon" src={`/api/icons/${encodeURIComponent(item.icon)}`} alt="" width="28" height="28" loading="lazy" />
+        {:else}
+          <span class="tile-mono-icon" aria-hidden="true">{item.name.slice(0, 2).toUpperCase()}</span>
+        {/if}
+      </div>
       <div class="tile-meta">
         {#if item.href}
           <a class="tile-name" href={item.href} target="_blank" rel="noopener noreferrer">{item.name}</a>
@@ -97,9 +194,12 @@
         {/if}
         {#if item.description}
           <span class="tile-desc" title={item.description}>{item.description}</span>
+        {:else if item.widget?.type === "home-assistant" && effectiveData?.state !== undefined}
+          <span class="tile-desc mono">{String(effectiveData.state)}{effectiveData.unit ? ` ${String(effectiveData.unit)}` : ""}</span>
         {/if}
       </div>
     </div>
+
     <div class="tile-badges">
       {#if item.discovered}
         <span class="badge-disc" title="Discovered from container labels">Docker</span>
@@ -107,40 +207,55 @@
       {#if stale}
         <span class="badge-stale" title="Serving cached fallback while upstream is unreachable">Stale</span>
       {/if}
-      {#if item.widget?.type === "ping" && data}
-        <span class="status-dot" class:up={data.up === true} class:down={data.up === false} title={data.up ? `Up (${data.latency_ms}ms)` : "Down"}></span>
+      {#if item.widget?.type === "ping" && effectiveData}
+        <span class="status-dot" class:up={effectiveData.up === true} class:down={effectiveData.up === false} title={effectiveData.up ? `Up (${effectiveData.latency_ms}ms)` : "Down"}></span>
+      {/if}
+      {#if item.widget?.type === "home-assistant" && canInvokeWidgetAction}
+        <button
+          type="button"
+          class="ha-toggle-btn"
+          class:active={isActiveState}
+          disabled={actionBusy}
+          onclick={requestTriggerAction}
+          title="Trigger Home Assistant action"
+        >
+          {actionBusy ? "..." : isActiveState ? "ON" : "Run"}
+        </button>
       {/if}
     </div>
   </div>
 
   {#if item.widget}
-    {#if loading && !data}
+    {#if effectiveLoading && !effectiveData}
       <div class="skeleton-row">
         <div class="skeleton" style="height:18px;width:45%"></div>
         <div class="skeleton" style="height:14px;width:70%"></div>
       </div>
-    {:else if errorMsg && !data}
+    {:else if effectiveError && !effectiveData}
       <div class="w-error">
-        <span>{errorMsg}</span>
-        <button class="btn btn-secondary" onclick={() => loadWidget(true)}>Retry</button>
+        <span>{effectiveError}</span>
+        {#if !previewMode}
+          <button class="btn btn-secondary" onclick={() => loadWidget(true)}>Retry</button>
+        {/if}
       </div>
-    {:else if data}
+    {:else if effectiveData}
       {#if item.widget.type === "server-stats"}
         <div class="metrics-row">
-          <div><span class="m-lbl">CPU</span><span class="m-val mono">{data.cpu_percent}%</span></div>
-          <div><span class="m-lbl">RAM</span><span class="m-val mono">{data.ram_percent}%</span></div>
-          <div><span class="m-lbl">Disk</span><span class="m-val mono">{data.disk_percent}%</span></div>
+          <div><span class="m-lbl">CPU</span><span class="m-val mono">{effectiveData.cpu_percent}%</span></div>
+          <div><span class="m-lbl">RAM</span><span class="m-val mono">{effectiveData.ram_percent}%</span></div>
+          <div><span class="m-lbl">Disk</span><span class="m-val mono">{effectiveData.disk_percent}%</span></div>
         </div>
-      {:else if item.widget.type === "moorage" && data.summary}
-        {@const sum = data.summary as Record<string, number>}
+      {:else if item.widget.type === "moorage" && effectiveData.summary}
+        {@const sum = effectiveData.summary as Record<string, number>}
         <div class="metrics-row">
           <div><span class="m-lbl">Hosts</span><span class="m-val mono">{sum.hostsOnline}/{sum.hostsTotal}</span></div>
           <div><span class="m-lbl">Stacks</span><span class="m-val mono">{sum.stacksRunning}/{sum.stacksTotal}</span></div>
           <div><span class="m-lbl">Updates</span><span class="m-val mono" class:accent={sum.updatesAvailable > 0}>{sum.updatesAvailable}</span></div>
         </div>
-      {:else if item.widget.type === "docker-containers" && Array.isArray(data)}
+      {:else if item.widget.type === "docker-containers" && (Array.isArray(effectiveData) || Array.isArray(effectiveData.items))}
+        {@const cList = Array.isArray(effectiveData) ? effectiveData : (effectiveData.items as Array<{ name: string; state: string }>)}
         <div class="list-compact">
-          {#each (data as Array<{ name: string; state: string }>).slice(0, 5) as c}
+          {#each cList.slice(0, 5) as c}
             <div class="list-row">
               <span>{c.name}</span>
               <span class="pill-mini" class:up={c.state === "running"}>{c.state}</span>
@@ -149,45 +264,106 @@
         </div>
       {:else if item.widget.type === "ping"}
         <div class="metrics-row">
-          <div><span class="m-lbl">Status</span><span class="m-val">{data.up ? "Up" : "Down"}</span></div>
-          <div><span class="m-lbl">Latency</span><span class="m-val mono">{data.latency_ms ?? 0} ms</span></div>
+          <div><span class="m-lbl">Status</span><span class="m-val">{effectiveData.up ? "Up" : "Down"}</span></div>
+          <div><span class="m-lbl">Latency</span><span class="m-val mono">{effectiveData.latency_ms ?? 0} ms</span></div>
+        </div>
+      {:else if item.widget.type === "home-assistant"}
+        {#if !isButtonStyle}
+          <div class="metrics-row">
+            <div>
+              <span class="m-lbl">{String(effectiveData.friendly_name || effectiveData.entity_id || "Entity")}</span>
+              <span class="m-val mono" class:accent={isActiveState}>
+                {String(effectiveData.state ?? "-")}{effectiveData.unit ? ` ${String(effectiveData.unit)}` : ""}
+              </span>
+            </div>
+            {#if effectiveData.secondary_value !== undefined}
+              <div>
+                <span class="m-lbl">{String(effectiveData.secondary_label || "Detail")}</span>
+                <span class="m-val mono">{String(effectiveData.secondary_value)}</span>
+              </div>
+            {/if}
+          </div>
+        {/if}
+      {:else if item.widget.type === "action"}
+        <div class="action-row">
+          <button
+            type="button"
+            class="btn btn-primary action-trigger"
+            disabled={actionBusy || kiosk || (!canEdit && !item.widget.allow_viewers)}
+            onclick={requestTriggerAction}
+          >
+            {actionBusy ? "Running..." : String(effectiveData.label || item.widget.options?.label || "Trigger")}
+          </button>
+          {#if actionFeedback}
+            <span class="act-msg" class:ok={actionFeedback.ok} class:fail={!actionFeedback.ok}>{actionFeedback.msg}</span>
+          {/if}
+        </div>
+      {:else if item.widget.type === "iframe"}
+        {@const frameURL = String(effectiveData.url || item.widget.url || "")}
+        {@const frameH = Number(effectiveData.height_px || 240)}
+        <div class="iframe-wrap">
+          <div class="iframe-bar">
+            <span class="mono iframe-host">{frameURL}</span>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn btn-ghost iframe-btn" onclick={() => (iframeLightbox = true)}>Expand</button>
+              <a class="btn btn-ghost iframe-btn" href={frameURL} target="_blank" rel="noopener noreferrer">Open ↗</a>
+            </div>
+          </div>
+          {#if frameURL}
+            <iframe
+              title={item.name}
+              src={frameURL}
+              style={`height:${Math.max(120, Math.min(600, frameH))}px;`}
+              sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+              referrerpolicy="no-referrer"
+              loading="lazy"
+            ></iframe>
+          {/if}
         </div>
       {:else if item.widget.type === "meme"}
         <div class="meme-box">
-          <button class="meme-thumb-btn" onclick={() => (lightboxOpen = true)} aria-label="Open full meme in lightbox">
-            <img class="meme-thumb" src={String(data.image_url || "")} alt={String(data.title || "Meme")} loading="lazy" />
-          </button>
+          {#if effectiveData.image_url}
+            <button class="meme-thumb-btn" onclick={() => (lightboxOpen = true)} aria-label="Open full meme in lightbox">
+              <img class="meme-thumb" src={String(effectiveData.image_url)} alt={String(effectiveData.title || "Meme")} loading="lazy" />
+            </button>
+          {:else}
+            <div class="meme-placeholder">Meme preview ready (connect or click Refresh)</div>
+          {/if}
           <div class="meme-foot">
-            <span class="meme-title" title={String(data.title || "")}>{data.title || "Meme"}</span>
-            <span class="m-lbl">{data.source}</span>
+            <span class="meme-title" title={String(effectiveData.title || "")}>{effectiveData.title || "Meme"}</span>
+            <span class="m-lbl">{effectiveData.source}</span>
           </div>
         </div>
-      {:else if item.widget.type === "rss" && Array.isArray(data.items)}
+      {:else if item.widget.type === "rss" && Array.isArray(effectiveData.items)}
         <div class="list-compact">
-          {#each (data.items as Array<{ title: string; link: string }>).slice(0, 4) as entry}
+          {#each (effectiveData.items as Array<{ title: string; link: string }>).slice(0, 4) as entry}
             <a class="list-link" href={entry.link} target="_blank" rel="noopener noreferrer">{entry.title}</a>
           {/each}
         </div>
-      {:else if item.widget.type === "releases" && Array.isArray(data.releases)}
+      {:else if item.widget.type === "releases" && Array.isArray(effectiveData.releases)}
         <div class="list-compact">
-          {#each (data.releases as Array<{ tag_name: string; html_url: string }>).slice(0, 4) as rel}
+          {#each (effectiveData.releases as Array<{ tag_name: string; html_url: string }>).slice(0, 4) as rel}
             <a class="list-link mono" href={rel.html_url} target="_blank" rel="noopener noreferrer">{rel.tag_name}</a>
           {/each}
         </div>
-      {:else if item.widget.type === "weather" && data.current}
-        {@const cur = data.current as Record<string, unknown>}
+      {:else if item.widget.type === "weather" && effectiveData.current}
+        {@const cur = effectiveData.current as Record<string, unknown>}
         <div class="metrics-row">
-          <div><span class="m-lbl">{data.location || "Weather"}</span><span class="m-val mono">{cur.temperature_2m}°C</span></div>
+          <div><span class="m-lbl">{effectiveData.location || "Weather"}</span><span class="m-val mono">{cur.temperature_2m}°C</span></div>
           <div><span class="m-lbl">Wind</span><span class="m-val mono">{cur.wind_speed_10m} km/h</span></div>
+        </div>
+      {:else if item.widget.type === "calendar"}
+        <div class="metrics-row">
+          <div><span class="m-lbl">{effectiveData.note || "Today"}</span><span class="m-val mono">{effectiveData.today}</span></div>
         </div>
       {:else if item.widget.type === "search"}
         <form onsubmit={submitWebSearch} class="search-inline">
-          <input class="input" bind:value={searchQuery} placeholder={String(data.placeholder || "Web search...")} />
+          <input class="input" bind:value={searchQuery} placeholder={String(effectiveData.placeholder || "Web search...")} />
           <button class="btn btn-secondary" type="submit">Go</button>
         </form>
-      {:else if Array.isArray(data.metrics)}
+      {:else if Array.isArray(effectiveData.metrics)}
         <div class="metrics-row">
-          {#each data.metrics as Array<{ label: string; value: string; unit?: string }> as m}
+          {#each effectiveData.metrics as Array<{ label: string; value: string; unit?: string }> as m}
             <div>
               <span class="m-lbl">{m.label}</span>
               <span class="m-val mono">{m.value}{m.unit || ""}</span>
@@ -197,21 +373,38 @@
       {/if}
     {/if}
   {/if}
+
+  {#if actionFeedback && item.widget?.type !== "action"}
+    <div class="act-msg" class:ok={actionFeedback.ok} class:fail={!actionFeedback.ok}>{actionFeedback.msg}</div>
+  {/if}
 </article>
 
-{#if lightboxOpen && item.widget?.type === "meme" && data}
+{#if confirmOpen}
+  <div class="lightbox-backdrop" role="dialog" aria-modal="true" aria-label="Confirm action">
+    <div class="card confirm-card">
+      <h3>Confirm {item.name}</h3>
+      <p>{item.widget?.confirm_text || `Execute action on ${item.name}?`}</p>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" class="btn btn-ghost" onclick={() => (confirmOpen = false)}>Cancel</button>
+        <button type="button" class="btn btn-primary" onclick={executeAction}>Run</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if lightboxOpen && item.widget?.type === "meme" && effectiveData}
   <div class="lightbox-backdrop" role="dialog" aria-modal="true" aria-label="Meme Lightbox">
     <div class="card lightbox-panel">
       <div class="lightbox-head">
         <div>
-          <strong>{data.title || "Meme"}</strong>
-          <span class="m-lbl" style="margin-left:8px;">{data.source}</span>
+          <strong>{effectiveData.title || "Meme"}</strong>
+          <span class="m-lbl" style="margin-left:8px;">{effectiveData.source}</span>
         </div>
         <div style="display:flex;gap:8px;align-items:center;">
-          {#if data.post_url}
-            <a class="btn btn-secondary" href={String(data.post_url)} target="_blank" rel="noopener noreferrer">Source</a>
+          {#if effectiveData.post_url}
+            <a class="btn btn-secondary" href={String(effectiveData.post_url)} target="_blank" rel="noopener noreferrer">Source</a>
           {/if}
-          {#if !kiosk}
+          {#if !kiosk && !previewMode}
             <button class="btn btn-secondary" disabled={memeCooldown} onclick={nextMeme}>
               {memeCooldown ? "Wait..." : "Next meme"}
             </button>
@@ -220,8 +413,30 @@
         </div>
       </div>
       <div class="lightbox-body">
-        <img src={String(data.image_url || "")} alt={String(data.title || "Meme")} />
+        <img src={String(effectiveData.image_url || "")} alt={String(effectiveData.title || "Meme")} />
       </div>
+    </div>
+  </div>
+{/if}
+
+{#if iframeLightbox && item.widget?.type === "iframe"}
+  {@const frameURL = String(effectiveData?.url || item.widget.url || "")}
+  <div class="lightbox-backdrop" role="dialog" aria-modal="true" aria-label={item.name}>
+    <div class="card lightbox-panel" style="width:92vw;height:88vh;">
+      <div class="lightbox-head">
+        <strong>{item.name}</strong>
+        <div style="display:flex;gap:8px;">
+          <a class="btn btn-secondary" href={frameURL} target="_blank" rel="noopener noreferrer">Open in new tab ↗</a>
+          <button class="btn btn-primary" onclick={() => (iframeLightbox = false)}>Close</button>
+        </div>
+      </div>
+      <iframe
+        title={item.name}
+        src={frameURL}
+        style="width:100%;flex:1;border:none;"
+        sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+        referrerpolicy="no-referrer"
+      ></iframe>
     </div>
   </div>
 {/if}
@@ -233,11 +448,22 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+    transition: box-shadow 150ms ease, transform 150ms ease;
+  }
+  .tile.ha-button-tile {
+    padding: 12px 14px;
+    min-height: 60px;
+    justify-content: center;
+    background: color-mix(in srgb, var(--tile-accent, var(--card-bg)) 10%, var(--card-bg));
+  }
+  .tile.ha-button-tile.ha-active {
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--tile-accent, var(--compass)) 55%, transparent), var(--card-shadow);
+    background: color-mix(in srgb, var(--tile-accent, var(--compass)) 16%, var(--card-bg));
   }
   .tile-head {
     display: flex;
     justify-content: space-between;
-    align-items: flex-start;
+    align-items: center;
     gap: 8px;
   }
   .tile-title-wrap {
@@ -245,6 +471,39 @@
     align-items: center;
     gap: 10px;
     min-width: 0;
+  }
+  .icon-frame {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  .icon-frame.tinted {
+    background: color-mix(in srgb, var(--ic-color, var(--compass)) 18%, var(--pier-raised));
+    border: 1px solid color-mix(in srgb, var(--ic-color, var(--compass)) 32%, transparent);
+  }
+  .ha-button-tile .icon-frame {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--ic-color, var(--tile-accent, var(--compass))) 16%, var(--pier-raised));
+  }
+  .tile-mdi-mask {
+    width: 22px;
+    height: 22px;
+    display: block;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+    -webkit-mask-position: center;
+    mask-position: center;
+    -webkit-mask-size: contain;
+    mask-size: contain;
+  }
+  .tile-emoji {
+    font-size: 20px;
+    line-height: 1;
   }
   .tile-icon {
     border-radius: 6px;
@@ -293,6 +552,21 @@
     gap: 6px;
     flex-shrink: 0;
   }
+  .ha-toggle-btn {
+    border: 1px solid var(--rope-strong);
+    background: var(--pier-raised);
+    color: var(--mist);
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .ha-toggle-btn.active {
+    background: var(--tile-accent, var(--compass));
+    color: var(--compass-ink);
+    border-color: transparent;
+  }
   .badge-disc,
   .badge-stale {
     font-size: 11px;
@@ -339,6 +613,53 @@
   }
   .m-val.accent {
     color: var(--compass-text);
+  }
+  .action-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .action-trigger {
+    flex-shrink: 0;
+  }
+  .act-msg {
+    font-size: 12px;
+  }
+  .act-msg.ok {
+    color: var(--afloat);
+  }
+  .act-msg.fail {
+    color: var(--adrift-text);
+  }
+  .iframe-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .iframe-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .iframe-host {
+    font-size: 11px;
+    color: var(--haze);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .iframe-btn {
+    height: 24px;
+    padding: 0 8px;
+    font-size: 11px;
+  }
+  .iframe-wrap iframe {
+    width: 100%;
+    border: 1px solid var(--rope-strong);
+    border-radius: 8px;
+    background: var(--well);
   }
   .skeleton-row {
     display: flex;
@@ -401,6 +722,18 @@
     object-fit: cover;
     display: block;
   }
+  .meme-placeholder {
+    height: 90px;
+    border-radius: 8px;
+    background: var(--well);
+    border: 1px dashed var(--rope-strong);
+    display: grid;
+    place-items: center;
+    font-size: 12px;
+    color: var(--haze);
+    padding: 8px;
+    text-align: center;
+  }
   .meme-foot {
     display: flex;
     justify-content: space-between;
@@ -417,6 +750,22 @@
   .search-inline {
     display: flex;
     gap: 6px;
+  }
+  .confirm-card {
+    width: 100%;
+    max-width: 380px;
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .confirm-card h3,
+  .confirm-card p {
+    margin: 0;
+  }
+  .confirm-card p {
+    color: var(--mist);
+    font-size: 13px;
   }
   .lightbox-backdrop {
     position: fixed;
@@ -457,11 +806,13 @@
   @media (max-width: 1023px) {
     .tile {
       grid-column: span 6 !important;
+      grid-row: span 1 !important;
     }
   }
   @media (max-width: 639px) {
     .tile {
       grid-column: span 1 !important;
+      grid-row: span 1 !important;
     }
   }
 </style>

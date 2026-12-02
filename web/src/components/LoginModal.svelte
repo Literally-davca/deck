@@ -1,19 +1,40 @@
 <script lang="ts">
+  import { onMount, untrack } from "svelte";
   import { api } from "../lib/api";
 
   interface Props {
     oidcEnabled: boolean;
+    oidcDisplayName?: string;
+    oidcAutoRedirect?: boolean;
+    oidcHideLocal?: boolean;
     passkeysEnabled: boolean;
     onSuccess: () => void;
     onClose: () => void;
   }
 
-  let { oidcEnabled, passkeysEnabled, onSuccess, onClose }: Props = $props();
+  let {
+    oidcEnabled,
+    oidcDisplayName = "Continue with SSO (OIDC)",
+    oidcAutoRedirect = false,
+    oidcHideLocal = false,
+    passkeysEnabled,
+    onSuccess,
+    onClose,
+  }: Props = $props();
 
   let username = $state("admin");
   let password = $state("");
   let errorMsg = $state("");
   let busy = $state(false);
+  const forceLocal =
+    typeof window !== "undefined" && new URLSearchParams(window.location.search).get("local") === "1";
+  let showLocalForm = $state(untrack(() => !oidcHideLocal || forceLocal));
+
+  onMount(() => {
+    if (oidcEnabled && oidcAutoRedirect && !forceLocal) {
+      window.location.href = "/api/auth/oidc/start";
+    }
+  });
 
   async function submitLogin(ev: Event) {
     ev.preventDefault();
@@ -41,31 +62,40 @@
     </div>
 
     {#if oidcEnabled}
-      <a class="btn btn-secondary" href="/api/auth/oidc/start">Continue with SSO (OIDC)</a>
+      <a class="btn btn-primary" href="/api/auth/oidc/start">{oidcDisplayName || "Continue with SSO (OIDC)"}</a>
     {/if}
 
-    <label class="field">
-      <span>Username</span>
-      <input class="input" bind:value={username} required />
-    </label>
+    {#if showLocalForm || !oidcEnabled}
+      <label class="field">
+        <span>Username</span>
+        <input class="input" bind:value={username} required />
+      </label>
 
-    <label class="field">
-      <span>Password</span>
-      <input class="input" type="password" bind:value={password} required />
-    </label>
+      <label class="field">
+        <span>Password</span>
+        <input class="input" type="password" bind:value={password} required />
+      </label>
 
-    {#if errorMsg}
-      <div class="err-box">{errorMsg}</div>
-    {/if}
-
-    <div class="modal-actions">
-      {#if passkeysEnabled}
-        <span class="hint">Passkeys configurable in Settings</span>
+      {#if errorMsg}
+        <div class="err-box">{errorMsg}</div>
       {/if}
-      <button class="btn btn-primary" type="submit" disabled={busy}>
-        {busy ? "Signing in..." : "Sign in"}
-      </button>
-    </div>
+
+      <div class="modal-actions">
+        {#if passkeysEnabled}
+          <span class="hint">Passkeys active on account</span>
+        {:else}
+          <span></span>
+        {/if}
+        <button class="btn btn-secondary" type="submit" disabled={busy}>
+          {busy ? "Signing in..." : "Sign in"}
+        </button>
+      </div>
+    {:else}
+      <div class="breakglass">
+        <span class="hint">Local login is hidden by OIDC policy.</span>
+        <button type="button" class="btn btn-ghost" onclick={() => (showLocalForm = true)}>Break-glass local sign in</button>
+      </div>
+    {/if}
   </form>
 </div>
 
@@ -114,6 +144,12 @@
     justify-content: space-between;
     align-items: center;
     margin-top: 4px;
+  }
+  .breakglass {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
   }
   .hint {
     font-size: 11px;

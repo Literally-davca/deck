@@ -34,12 +34,22 @@ type oidcStatePayload struct {
 type OIDCManager struct {
 	mu       sync.Mutex
 	issuer   string
+	caBundle string
 	provider *oidc.Provider
 }
 
 // NewOIDCManager creates a lazy OIDC manager (never fails startup if IdP is temporarily offline).
 func NewOIDCManager() *OIDCManager {
 	return &OIDCManager{}
+}
+
+// Invalidate clears cached OIDC discovery metadata so updated UI settings take effect immediately.
+func (m *OIDCManager) Invalidate() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.provider = nil
+	m.issuer = ""
+	m.caBundle = ""
 }
 
 func (m *OIDCManager) getProvider(ctx context.Context, cfg *config.OIDCConfig) (*oidc.Provider, *http.Client, error) {
@@ -52,7 +62,7 @@ func (m *OIDCManager) getProvider(ctx context.Context, cfg *config.OIDCConfig) (
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.provider != nil && m.issuer == cfg.Issuer {
+	if m.provider != nil && m.issuer == cfg.Issuer && m.caBundle == cfg.CABundlePath {
 		return m.provider, client, nil
 	}
 	pCtx := oidc.ClientContext(ctx, client)
@@ -62,7 +72,47 @@ func (m *OIDCManager) getProvider(ctx context.Context, cfg *config.OIDCConfig) (
 	}
 	m.provider = prov
 	m.issuer = cfg.Issuer
+	m.caBundle = cfg.CABundlePath
 	return prov, client, nil
+}
+
+// TestDiscovery probes <issuer>/.well-known/openid-configuration with an optional custom CA bundle.
+func TestDiscovery(ctx context.Context, cfg *config.OIDCConfig) (map[string]any, error) {
+	if cfg == nil || strings.TrimSpace(cfg.Issuer) == "" {
+		return nil, errors.New("issuer URL is required")
+	}
+	client, err := httpClientWithCA(cfg.CABundlePath)
+	if err != nil {
+		return nil, err
+	}
+	tCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+
+	wellKnown := strings.TrimRight(strings.TrimSpace(cfg.Issuer), "/") + "/.well-known/openid-configuration"
+	req, err := http.NewRequestWithContext(tCtx, http.MethodGet, wellKnown, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("discovery request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("discovery returned HTTP %d", resp.StatusCode)
+	}
+	var doc map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		return nil, fmt.Errorf("invalid OIDC discovery JSON: %w", err)
+	}
+	return map[string]any{
+		"issuer":                 doc["issuer"],
+		"authorization_endpoint": doc["authorization_endpoint"],
+		"token_endpoint":         doc["token_endpoint"],
+		"userinfo_endpoint":      doc["userinfo_endpoint"],
+		"jwks_uri":               doc["jwks_uri"],
+		"scopes_supported":       doc["scopes_supported"],
+	}, nil
 }
 
 // StartLogin initiates Authorization Code + PKCE redirect.

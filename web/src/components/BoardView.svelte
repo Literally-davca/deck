@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { api, type Actor, type BoardPayload, type BoardSummary, type PersonalBookmark } from "../lib/api";
+  import { untrack } from "svelte";
+  import { api, type Actor, type BoardPayload, type BoardSummary, type PersonalBookmark, type PinnedLink } from "../lib/api";
+  import { clampSpan, groupColumns } from "../lib/grid";
   import WidgetCard from "./WidgetCard.svelte";
 
   interface Props {
@@ -8,11 +10,13 @@
     actor: Actor;
     authMode: string;
     activeSlug: string;
+    globalPinnedLinks: PinnedLink[];
     onSelectBoard: (slug: string) => void;
     onEnterEdit: () => void;
     onOpenSettings: () => void;
     onOpenLogin: () => void;
     onLogout: () => void;
+    onRefresh?: () => void;
   }
 
   let {
@@ -21,11 +25,13 @@
     actor,
     authMode,
     activeSlug,
+    globalPinnedLinks = [],
     onSelectBoard,
     onEnterEdit,
     onOpenSettings,
     onOpenLogin,
     onLogout,
+    onRefresh,
   }: Props = $props();
 
   let searchTerm = $state("");
@@ -33,7 +39,12 @@
   let bookmarks = $state<PersonalBookmark[]>([]);
   let newBmTitle = $state("");
   let newBmHref = $state("");
+  let newBmScope = $state<"personal" | "global">("personal");
   let showBmForm = $state(false);
+
+  const canManageGlobalPins = $derived(
+    !board?.kiosk && (authMode === "none" || (actor.authenticated && (actor.role === "admin" || actor.role === "editor")))
+  );
 
   async function loadPersonalBookmarks() {
     if (!actor.authenticated || board?.kiosk) {
@@ -48,9 +59,20 @@
     }
   }
 
-  async function addPersonalBookmark(ev: Event) {
+  async function addPinnedLink(ev: Event) {
     ev.preventDefault();
     if (!newBmTitle.trim() || !newBmHref.trim()) return;
+    if (newBmScope === "global" && canManageGlobalPins) {
+      await api<PinnedLink>("/api/pinned-links", {
+        method: "POST",
+        body: JSON.stringify({ title: newBmTitle.trim(), href: newBmHref.trim() }),
+      });
+      newBmTitle = "";
+      newBmHref = "";
+      showBmForm = false;
+      onRefresh?.();
+      return;
+    }
     const created = await api<PersonalBookmark>("/api/me/bookmarks", {
       method: "POST",
       body: JSON.stringify({ title: newBmTitle.trim(), href: newBmHref.trim() }),
@@ -66,9 +88,16 @@
     bookmarks = bookmarks.filter((b) => b.id !== id);
   }
 
+  async function deleteGlobalPin(id: string) {
+    await api(`/api/pinned-links/${encodeURIComponent(id)}`, { method: "DELETE" });
+    onRefresh?.();
+  }
+
   $effect(() => {
     if (actor.authenticated) {
-      loadPersonalBookmarks();
+      untrack(() => loadPersonalBookmarks());
+    } else {
+      bookmarks = [];
     }
   });
 
@@ -95,6 +124,10 @@
       }))
       .filter((g) => g.items.length > 0);
   });
+
+  const showPinnedBar = $derived(
+    !board?.kiosk && (globalPinnedLinks.length > 0 || actor.authenticated || canManageGlobalPins)
+  );
 </script>
 
 <svelte:window onkeydown={onGlobalKey} />
@@ -103,7 +136,7 @@
   {#if !board?.kiosk}
     <header class="topbar">
       <div class="brand">
-        <span class="logo-mark" aria-hidden="true">D</span>
+        <img class="logo-mark-img" src="/favicon.svg" alt="" width="28" height="28" />
         <span class="brand-title">{board?.title || "Deck"}</span>
         {#if boards.length > 1}
           <nav class="board-tabs" aria-label="Boards">
@@ -150,23 +183,46 @@
     <div class="banner-warn">Docker discovery warning: {board.discovery_warning}</div>
   {/if}
 
-  {#if actor.authenticated && !board?.kiosk}
+  {#if showPinnedBar}
     <section class="personal-bar">
       <div class="personal-head">
-        <span class="section-title">Personal Pinned Links</span>
-        <button class="btn btn-ghost" onclick={() => (showBmForm = !showBmForm)}>
-          {showBmForm ? "Cancel" : "+ Pin link"}
-        </button>
+        <span class="section-title">Pinned Links</span>
+        {#if actor.authenticated || canManageGlobalPins}
+          <button
+            class="btn btn-ghost"
+            onclick={() => {
+              showBmForm = !showBmForm;
+              if (!actor.authenticated && canManageGlobalPins) newBmScope = "global";
+            }}
+          >
+            {showBmForm ? "Cancel" : "+ Pin link"}
+          </button>
+        {/if}
       </div>
       {#if showBmForm}
-        <form class="bm-form" onsubmit={addPersonalBookmark}>
+        <form class="bm-form" onsubmit={addPinnedLink}>
           <input class="input" bind:value={newBmTitle} placeholder="Title" required />
           <input class="input" bind:value={newBmHref} placeholder="https://..." required />
+          {#if actor.authenticated && canManageGlobalPins}
+            <select class="input bm-scope" bind:value={newBmScope} aria-label="Pin scope">
+              <option value="personal">Personal (only me)</option>
+              <option value="global">Global (all viewers)</option>
+            </select>
+          {/if}
           <button class="btn btn-primary" type="submit">Save</button>
         </form>
       {/if}
-      {#if bookmarks.length > 0}
+      {#if globalPinnedLinks.length > 0 || bookmarks.length > 0}
         <div class="bm-list">
+          {#each globalPinnedLinks as gp}
+            <div class="bm-chip card global-pin">
+              <span class="pin-tag" title="Global pinned link visible to everyone">Global</span>
+              <a href={gp.href} target="_blank" rel="noopener noreferrer">{gp.title}</a>
+              {#if canManageGlobalPins}
+                <button class="bm-del" onclick={() => deleteGlobalPin(gp.id)} aria-label="Remove global pinned link">×</button>
+              {/if}
+            </div>
+          {/each}
           {#each bookmarks as bm}
             <div class="bm-chip card">
               <a href={bm.href} target="_blank" rel="noopener noreferrer">{bm.title}</a>
@@ -192,16 +248,33 @@
       {/if}
     </div>
   {:else}
-    {#each filteredGroups as group}
-      <section class="group-section">
-        <h2 class="section-title">{group.name} <span class="count">{group.items?.length || 0}</span></h2>
-        <div class="deck-grid">
-          {#each group.items || [] as item (item.id || item.name)}
-            <WidgetCard boardSlug={board.slug} {item} kiosk={board.kiosk} />
-          {/each}
-        </div>
-      </section>
-    {/each}
+    <div class="board-groups-grid">
+      {#each filteredGroups as group}
+        {@const gCols = groupColumns(group)}
+        {@const gW = clampSpan(group.w, 12, 12)}
+        {@const gH = clampSpan(group.h, 1, 6)}
+        <section
+          class="group-section"
+          style={`grid-column: span ${gW}; grid-row: span ${gH};`}
+        >
+          <h2 class="section-title">{group.name} <span class="count">{group.items?.length || 0}</span></h2>
+          <div
+            class="deck-grid"
+            style={`grid-template-columns: repeat(${gCols}, minmax(0, 1fr));`}
+          >
+            {#each group.items || [] as item (item.id || item.name)}
+              <WidgetCard
+                boardSlug={board.slug}
+                {item}
+                kiosk={board.kiosk}
+                canEdit={board.can_edit}
+                groupCols={gCols}
+              />
+            {/each}
+          </div>
+        </section>
+      {/each}
+    </div>
   {/if}
 </div>
 
@@ -227,15 +300,12 @@
     gap: 12px;
     flex-wrap: wrap;
   }
-  .logo-mark {
+  .logo-mark-img {
     width: 28px;
     height: 28px;
     border-radius: 7px;
-    background: var(--compass);
-    color: var(--compass-ink);
-    display: grid;
-    place-items: center;
-    font-weight: 600;
+    display: block;
+    flex-shrink: 0;
   }
   .brand-title {
     font-size: 18px;
@@ -282,9 +352,21 @@
     font-size: 11px;
     color: var(--haze);
   }
-  .deck-grid {
+  .board-groups-grid {
     display: grid;
     grid-template-columns: repeat(12, minmax(0, 1fr));
+    grid-auto-flow: dense;
+    gap: 20px;
+    align-items: start;
+  }
+  .group-section {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .deck-grid {
+    display: grid;
+    grid-auto-flow: dense;
     gap: var(--grid-gap);
   }
   .empty-state {
@@ -335,6 +417,9 @@
   .bm-form .input {
     max-width: 240px;
   }
+  .bm-scope {
+    max-width: 190px;
+  }
   .bm-list {
     display: flex;
     flex-wrap: wrap;
@@ -346,6 +431,18 @@
     gap: 8px;
     padding: 5px 10px;
     font-size: 13px;
+  }
+  .bm-chip.global-pin {
+    border: 1px solid color-mix(in srgb, var(--compass) 28%, transparent);
+  }
+  .pin-tag {
+    font-size: 10px;
+    text-transform: uppercase;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: var(--compass-wash);
+    color: var(--compass-text);
+    font-weight: 600;
   }
   .bm-chip a {
     color: var(--foam);
@@ -360,13 +457,21 @@
     line-height: 1;
   }
   @media (max-width: 1023px) {
-    .deck-grid {
+    .board-groups-grid {
       grid-template-columns: repeat(6, minmax(0, 1fr));
+    }
+    .group-section {
+      grid-column: 1 / -1 !important;
+      grid-row: span 1 !important;
+    }
+    .deck-grid {
+      grid-template-columns: repeat(6, minmax(0, 1fr)) !important;
     }
   }
   @media (max-width: 639px) {
+    .board-groups-grid,
     .deck-grid {
-      grid-template-columns: 1fr;
+      grid-template-columns: 1fr !important;
     }
     .search-box {
       width: 100%;

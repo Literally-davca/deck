@@ -16,9 +16,31 @@ type DeckConfig struct {
 	Theme        ThemeConfig           `yaml:"theme,omitempty" json:"theme"`
 	Auth         AuthConfig            `yaml:"auth,omitempty" json:"auth"`
 	Discovery    DiscoveryConfig       `yaml:"discovery,omitempty" json:"discovery"`
+	Integrations IntegrationsConfig    `yaml:"integrations,omitempty" json:"integrations,omitempty"`
+	PinnedLinks  []PinnedLinkConfig    `yaml:"pinned_links,omitempty" json:"pinned_links,omitempty"`
 	Groups       []GroupConfig         `yaml:"groups,omitempty" json:"groups,omitempty"`
 	Boards       map[string]*BoardSpec `yaml:"boards,omitempty" json:"boards,omitempty"`
 	BoardOrder   []string              `yaml:"-" json:"board_order,omitempty"`
+}
+
+// IntegrationsConfig configures optional external integrations such as Home Assistant.
+type IntegrationsConfig struct {
+	HomeAssistant *HomeAssistantConfig `yaml:"home_assistant,omitempty" json:"home_assistant,omitempty"`
+}
+
+// HomeAssistantConfig configures a single server-side Home Assistant instance connection.
+type HomeAssistantConfig struct {
+	URL          string `yaml:"url,omitempty" json:"url,omitempty"`
+	Token        string `yaml:"token,omitempty" json:"-"`
+	CABundlePath string `yaml:"ca_bundle,omitempty" json:"ca_bundle,omitempty"`
+}
+
+// PinnedLinkConfig represents a globally shared pinned quick-link bar item in deck.yaml.
+type PinnedLinkConfig struct {
+	ID    string `yaml:"id,omitempty" json:"id"`
+	Title string `yaml:"title" json:"title"`
+	Href  string `yaml:"href" json:"href"`
+	Icon  string `yaml:"icon,omitempty" json:"icon,omitempty"`
 }
 
 // ThemeConfig controls built-in presets, color mode, and CSS token overrides.
@@ -108,11 +130,14 @@ type BoardAccess struct {
 	Edit []string `yaml:"edit,omitempty" json:"edit,omitempty"` // defaults to ["role:admin"]
 }
 
-// GroupConfig represents a visual section of tiles and widgets.
+// GroupConfig represents a visual section of tiles and widgets on the 12-col board grid.
 type GroupConfig struct {
 	ID        string       `yaml:"id,omitempty" json:"id"`
 	Name      string       `yaml:"name" json:"name"`
 	Collapsed bool         `yaml:"collapsed,omitempty" json:"collapsed,omitempty"`
+	W         int          `yaml:"w,omitempty" json:"w,omitempty"`
+	H         int          `yaml:"h,omitempty" json:"h,omitempty"`
+	Cols      int          `yaml:"cols,omitempty" json:"cols,omitempty"`
 	Items     []ItemConfig `yaml:"items,omitempty" json:"items"`
 }
 
@@ -122,6 +147,9 @@ type ItemConfig struct {
 	Name        string        `yaml:"name" json:"name"`
 	Href        string        `yaml:"href,omitempty" json:"href,omitempty"`
 	Icon        string        `yaml:"icon,omitempty" json:"icon,omitempty"`
+	IconColor   string        `yaml:"icon_color,omitempty" json:"icon_color,omitempty"`
+	Style       string        `yaml:"style,omitempty" json:"style,omitempty"` // card | button
+	Color       string        `yaml:"color,omitempty" json:"color,omitempty"`
 	Description string        `yaml:"description,omitempty" json:"description,omitempty"`
 	Container   string        `yaml:"container,omitempty" json:"container,omitempty"`
 	Ping        string        `yaml:"ping,omitempty" json:"ping,omitempty"`
@@ -136,23 +164,26 @@ type ItemConfig struct {
 
 // WidgetConfig configures a server-proxied widget attached to a tile or standalone card.
 type WidgetConfig struct {
-	Type       string            `yaml:"type" json:"type"`
-	URL        string            `yaml:"url,omitempty" json:"url,omitempty"`
-	Socket     string            `yaml:"socket,omitempty" json:"socket,omitempty"`
-	APIKey     string            `yaml:"api_key,omitempty" json:"-"`
-	Username   string            `yaml:"username,omitempty" json:"-"`
-	Password   string            `yaml:"password,omitempty" json:"-"`
-	Token      string            `yaml:"token,omitempty" json:"-"`
-	Headers    map[string]string `yaml:"headers,omitempty" json:"-"`
-	Method     string            `yaml:"method,omitempty" json:"method,omitempty"`
-	Refresh    string            `yaml:"refresh,omitempty" json:"refresh,omitempty"`
-	Cadence    string            `yaml:"cadence,omitempty" json:"cadence,omitempty"` // daily | hourly | <duration>
-	Source     string            `yaml:"source,omitempty" json:"source,omitempty"`
-	Subreddits []string          `yaml:"subreddits,omitempty" json:"subreddits,omitempty"`
-	AllowNSFW  bool              `yaml:"allow_nsfw,omitempty" json:"allow_nsfw,omitempty"`
-	Fields     []WidgetFieldSpec `yaml:"fields,omitempty" json:"fields,omitempty"`
-	Options    map[string]any    `yaml:"options,omitempty" json:"options,omitempty"`
-	HasSecrets bool              `yaml:"-" json:"has_secrets,omitempty"`
+	Type         string            `yaml:"type" json:"type"`
+	URL          string            `yaml:"url,omitempty" json:"url,omitempty"`
+	Socket       string            `yaml:"socket,omitempty" json:"socket,omitempty"`
+	APIKey       string            `yaml:"api_key,omitempty" json:"-"`
+	Username     string            `yaml:"username,omitempty" json:"-"`
+	Password     string            `yaml:"password,omitempty" json:"-"`
+	Token        string            `yaml:"token,omitempty" json:"-"`
+	Headers      map[string]string `yaml:"headers,omitempty" json:"-"`
+	Method       string            `yaml:"method,omitempty" json:"method,omitempty"`
+	Refresh      string            `yaml:"refresh,omitempty" json:"refresh,omitempty"`
+	Cadence      string            `yaml:"cadence,omitempty" json:"cadence,omitempty"` // daily | hourly | <duration>
+	Source       string            `yaml:"source,omitempty" json:"source,omitempty"`
+	Subreddits   []string          `yaml:"subreddits,omitempty" json:"subreddits,omitempty"`
+	AllowNSFW    bool              `yaml:"allow_nsfw,omitempty" json:"allow_nsfw,omitempty"`
+	AllowViewers bool              `yaml:"allow_viewers,omitempty" json:"allow_viewers,omitempty"`
+	Confirm      bool              `yaml:"confirm,omitempty" json:"confirm,omitempty"`
+	ConfirmText  string            `yaml:"confirm_text,omitempty" json:"confirm_text,omitempty"`
+	Fields       []WidgetFieldSpec `yaml:"fields,omitempty" json:"fields,omitempty"`
+	Options      map[string]any    `yaml:"options,omitempty" json:"options,omitempty"`
+	HasSecrets   bool              `yaml:"-" json:"has_secrets,omitempty"`
 }
 
 // WidgetFieldSpec maps a JSON/Prometheus field extraction rule in generic widgets.
@@ -251,8 +282,18 @@ func (c *DeckConfig) Validate() error {
 
 func validateGroups(groups []GroupConfig) error {
 	for i := range groups {
-		for j := range groups[i].Items {
-			it := &groups[i].Items[j]
+		g := &groups[i]
+		if g.W < 0 || g.W > 12 {
+			return fmt.Errorf("group %q width w=%d must be 0..12", g.Name, g.W)
+		}
+		if g.H < 0 || g.H > 12 {
+			return fmt.Errorf("group %q height h=%d must be 0..12", g.Name, g.H)
+		}
+		if g.Cols < 0 || g.Cols > 12 {
+			return fmt.Errorf("group %q cols=%d must be 0..12", g.Name, g.Cols)
+		}
+		for j := range g.Items {
+			it := &g.Items[j]
 			if it.W < 0 || it.W > 12 {
 				return fmt.Errorf("item %q width w=%d must be 0..12", it.Name, it.W)
 			}

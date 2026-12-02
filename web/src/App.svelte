@@ -131,7 +131,12 @@
   {#if editMode && board && EditModeComp}
     <EditModeComp
       {board}
+      lowPower={Boolean(boot.theme?.low_power)}
       onSaved={() => { editMode = false; refreshAll(activeSlug); }}
+      onBoardCreated={async (slug) => {
+        window.history.pushState({}, "", `/b/${slug}`);
+        await refreshAll(slug);
+      }}
       onCancel={() => (editMode = false)}
     />
   {:else}
@@ -141,17 +146,20 @@
       actor={boot.actor || { subject: "", role: "anonymous", authenticated: false }}
       authMode={boot.auth_mode || "edit-only"}
       {activeSlug}
+      globalPinnedLinks={boot.pinned_links || []}
       onSelectBoard={(slug) => { window.history.pushState({}, "", `/b/${slug}`); refreshAll(slug); }}
       onEnterEdit={enterEdit}
       onOpenSettings={openSettings}
       onOpenLogin={openLogin}
       onLogout={logout}
+      onRefresh={() => refreshAll(activeSlug)}
     />
   {/if}
 
   {#if settingsOpen && SettingsComp}
     <SettingsComp
       revision={boot.revision || ""}
+      readOnly={Boolean(boot.read_only)}
       theme={boot.theme || {}}
       onUpdated={() => refreshAll(activeSlug)}
       onClose={() => (settingsOpen = false)}
@@ -161,6 +169,9 @@
   {#if loginOpen && LoginComp}
     <LoginComp
       oidcEnabled={Boolean(boot.oidc_enabled)}
+      oidcDisplayName={boot.oidc_display_name}
+      oidcAutoRedirect={Boolean(boot.oidc_auto_redirect)}
+      oidcHideLocal={Boolean(boot.oidc_hide_local)}
       passkeysEnabled={Boolean(boot.passkeys_enabled)}
       onSuccess={() => { loginOpen = false; refreshAll(activeSlug); }}
       onClose={() => (loginOpen = false)}
