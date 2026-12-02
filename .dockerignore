@@ -1,0 +1,8 @@
+.git
+.devmap
+/data
+/web/node_modules
+/internal/web/dist
+/deck
+/deck.exe
+RESEARCH.md

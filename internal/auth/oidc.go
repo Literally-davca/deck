@@ -1,0 +1,273 @@
+package auth
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coreos/go-oidc/v3/oidc"
+	"golang.org/x/oauth2"
+
+	"deck/internal/config"
+)
+
+const oidcStateCookie = "deck_oidc_state"
+
+type oidcStatePayload struct {
+	State     string `json:"s"`
+	Nonce     string `json:"n"`
+	Verifier  string `json:"v"`
+	ExpiresAt int64  `json:"e"`
+}
+
+// OIDCManager handles lazy OIDC discovery, PKCE flows, and zero-DB JIT group mapping.
+type OIDCManager struct {
+	mu       sync.Mutex
+	issuer   string
+	provider *oidc.Provider
+}
+
+// NewOIDCManager creates a lazy OIDC manager (never fails startup if IdP is temporarily offline).
+func NewOIDCManager() *OIDCManager {
+	return &OIDCManager{}
+}
+
+func (m *OIDCManager) getProvider(ctx context.Context, cfg *config.OIDCConfig) (*oidc.Provider, *http.Client, error) {
+	if cfg == nil || !cfg.Enabled || cfg.Issuer == "" || cfg.ClientID == "" {
+		return nil, nil, errors.New("OIDC is not configured")
+	}
+	client, err := httpClientWithCA(cfg.CABundlePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.provider != nil && m.issuer == cfg.Issuer {
+		return m.provider, client, nil
+	}
+	pCtx := oidc.ClientContext(ctx, client)
+	prov, err := oidc.NewProvider(pCtx, cfg.Issuer)
+	if err != nil {
+		return nil, nil, fmt.Errorf("OIDC discovery failed: %w", err)
+	}
+	m.provider = prov
+	m.issuer = cfg.Issuer
+	return prov, client, nil
+}
+
+// StartLogin initiates Authorization Code + PKCE redirect.
+func (m *OIDCManager) StartLogin(w http.ResponseWriter, r *http.Request, cfg *config.DeckConfig, secrets *config.Secrets) error {
+	oc := cfg.Auth.OIDC
+	prov, _, err := m.getProvider(r.Context(), oc)
+	if err != nil {
+		return err
+	}
+	secret, _ := config.InterpolateString(oc.ClientSecret, secrets, nil)
+	oauthCfg := oauth2.Config{
+		ClientID:     oc.ClientID,
+		ClientSecret: secret,
+		Endpoint:     prov.Endpoint(),
+		RedirectURL:  resolveRedirectURL(r, oc.RedirectURL),
+		Scopes:       []string{oidc.ScopeOpenID, "profile", "groups"},
+	}
+
+	state := randB64(24)
+	nonce := randB64(24)
+	verifier := oauth2.GenerateVerifier()
+
+	raw, _ := json.Marshal(oidcStatePayload{
+		State:     state,
+		Nonce:     nonce,
+		Verifier:  verifier,
+		ExpiresAt: time.Now().Add(10 * time.Minute).Unix(),
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name:     oidcStateCookie,
+		Value:    base64.RawURLEncoding.EncodeToString(raw),
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   isHTTPSRequest(r),
+		MaxAge:   600,
+	})
+	authURL := oauthCfg.AuthCodeURL(state, oidc.Nonce(nonce), oauth2.S256ChallengeOption(verifier))
+	http.Redirect(w, r, authURL, http.StatusFound)
+	return nil
+}
+
+// HandleCallback validates state/nonce/PKCE and maps groups claim via explicit allowlists.
+func (m *OIDCManager) HandleCallback(r *http.Request, cfg *config.DeckConfig, secrets *config.Secrets) (Actor, error) {
+	oc := cfg.Auth.OIDC
+	c, err := r.Cookie(oidcStateCookie)
+	if err != nil {
+		return Actor{}, errors.New("missing OIDC login state")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(c.Value)
+	if err != nil {
+		return Actor{}, errors.New("invalid OIDC state")
+	}
+	var st oidcStatePayload
+	if err := json.Unmarshal(raw, &st); err != nil || time.Now().Unix() > st.ExpiresAt {
+		return Actor{}, errors.New("OIDC login session expired")
+	}
+	if r.URL.Query().Get("state") != st.State {
+		return Actor{}, errors.New("OIDC state mismatch")
+	}
+
+	prov, client, err := m.getProvider(r.Context(), oc)
+	if err != nil {
+		return Actor{}, err
+	}
+	secret, _ := config.InterpolateString(oc.ClientSecret, secrets, nil)
+	oauthCfg := oauth2.Config{
+		ClientID:     oc.ClientID,
+		ClientSecret: secret,
+		Endpoint:     prov.Endpoint(),
+		RedirectURL:  resolveRedirectURL(r, oc.RedirectURL),
+		Scopes:       []string{oidc.ScopeOpenID, "profile", "groups"},
+	}
+
+	pCtx := oidc.ClientContext(r.Context(), client)
+	tok, err := oauthCfg.Exchange(pCtx, r.URL.Query().Get("code"), oauth2.VerifierOption(st.Verifier))
+	if err != nil {
+		return Actor{}, fmt.Errorf("OIDC token exchange failed: %w", err)
+	}
+	rawID, ok := tok.Extra("id_token").(string)
+	if !ok || rawID == "" {
+		return Actor{}, errors.New("OIDC response missing id_token")
+	}
+	verifier := prov.Verifier(&oidc.Config{ClientID: oc.ClientID})
+	idToken, err := verifier.Verify(pCtx, rawID)
+	if err != nil {
+		return Actor{}, fmt.Errorf("OIDC token verification failed: %w", err)
+	}
+	if idToken.Nonce != st.Nonce {
+		return Actor{}, errors.New("OIDC nonce mismatch")
+	}
+
+	var claims map[string]any
+	if err := idToken.Claims(&claims); err != nil {
+		return Actor{}, err
+	}
+	return mapOIDCClaimsToActor(claims, oc)
+}
+
+func mapOIDCClaimsToActor(claims map[string]any, oc *config.OIDCConfig) (Actor, error) {
+	sub, _ := claims["sub"].(string)
+	if sub == "" {
+		return Actor{}, errors.New("OIDC token missing subject")
+	}
+	dn, _ := claims["preferred_username"].(string)
+	if dn == "" {
+		dn, _ = claims["name"].(string)
+	}
+	if dn == "" {
+		dn = sub
+	}
+
+	grpClaim := oc.GroupsClaim
+	if grpClaim == "" {
+		grpClaim = "groups"
+	}
+	var groups []string
+	if rawG, ok := claims[grpClaim].([]any); ok {
+		for _, g := range rawG {
+			if s, ok := g.(string); ok && s != "" {
+				groups = append(groups, s)
+			}
+		}
+	}
+
+	role := ""
+	for _, g := range groups {
+		if containsStr(oc.AdminGroups, g) {
+			role = RoleAdmin
+			break
+		}
+	}
+	if role == "" {
+		for _, g := range groups {
+			if containsStr(oc.EditorGroups, g) {
+				role = RoleEditor
+				break
+			}
+		}
+	}
+	if role == "" && len(oc.AllowedGroups) > 0 {
+		for _, g := range groups {
+			if containsStr(oc.AllowedGroups, g) {
+				role = RoleViewer
+				break
+			}
+		}
+	}
+	// Fail closed when allowlists are configured and none match (prevents open-door OIDC).
+	if role == "" {
+		if len(oc.AllowedGroups) > 0 || len(oc.AdminGroups) > 0 || len(oc.EditorGroups) > 0 {
+			return Actor{}, errors.New("account is not in an allowed OIDC group")
+		}
+		role = RoleViewer
+	}
+
+	return Actor{
+		Subject:       "oidc:" + sub,
+		DisplayName:   dn,
+		Role:          role,
+		Groups:        groups,
+		Authenticated: true,
+		AuthSource:    "oidc",
+	}, nil
+}
+
+func containsStr(list []string, target string) bool {
+	for _, v := range list {
+		if v == target {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveRedirectURL(r *http.Request, configured string) string {
+	if configured != "" {
+		return configured
+	}
+	scheme := "http"
+	if isHTTPSRequest(r) {
+		scheme = "https"
+	}
+	return fmt.Sprintf("%s://%s/api/auth/oidc/callback", scheme, r.Host)
+}
+
+func httpClientWithCA(caPath string) (*http.Client, error) {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if strings.TrimSpace(caPath) != "" {
+		pemBytes, err := os.ReadFile(caPath)
+		if err != nil {
+			return nil, fmt.Errorf("read OIDC CA bundle: %w", err)
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		pool.AppendCertsFromPEM(pemBytes)
+		tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	}
+	return &http.Client{Timeout: 10 * time.Second, Transport: tr}, nil
+}
+
+func randB64(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}

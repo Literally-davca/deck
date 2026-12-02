@@ -1,0 +1,421 @@
+package widgets
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/tidwall/gjson"
+
+	"deck/internal/config"
+	"deck/internal/discovery"
+)
+
+// MetricItem represents a single display metric rendered inside a widget card.
+type MetricItem struct {
+	Label string `json:"label"`
+	Value string `json:"value"`
+	Unit  string `json:"unit,omitempty"`
+}
+
+// DeclarativeSpec defines a compact server-side widget proxy descriptor (Homepage pattern in Go).
+type DeclarativeSpec struct {
+	Type             string
+	AllowedEndpoints map[string]string // endpointKey -> URL path
+	AuthScheme       string            // none | bearer | x-api-key | query-auth | query-apikey | basic | header:<Name>
+	DefaultTTL       time.Duration
+	Fields           []config.WidgetFieldSpec
+}
+
+var builtinSpecs = map[string]DeclarativeSpec{
+	"pihole": {
+		Type:             "pihole",
+		AllowedEndpoints: map[string]string{"summary": "/admin/api.php?summaryRaw", "stats": "/api/stats/summary"},
+		AuthScheme:       "query-auth",
+		DefaultTTL:       30 * time.Second,
+		Fields: []config.WidgetFieldSpec{
+			{Label: "Queries", Path: "dns_queries_today|queries.total"},
+			{Label: "Blocked", Path: "ads_blocked_today|queries.blocked"},
+			{Label: "Percent", Path: "ads_percentage_today|queries.percent_blocked", Unit: "%"},
+		},
+	},
+	"adguard": {
+		Type:             "adguard",
+		AllowedEndpoints: map[string]string{"summary": "/control/stats"},
+		AuthScheme:       "basic",
+		DefaultTTL:       30 * time.Second,
+		Fields: []config.WidgetFieldSpec{
+			{Label: "Queries", Path: "num_dns_queries"},
+			{Label: "Blocked", Path: "num_blocked_filtering"},
+			{Label: "Latency", Path: "avg_processing_time", Unit: "s"},
+		},
+	},
+	"uptimekuma": {
+		Type:             "uptimekuma",
+		AllowedEndpoints: map[string]string{"summary": "/api/status-page/heartbeat/default"},
+		AuthScheme:       "none",
+		DefaultTTL:       30 * time.Second,
+		Fields: []config.WidgetFieldSpec{
+			{Label: "Monitors", Path: "heartbeatList.@keys.#"},
+		},
+	},
+	"sonarr": {
+		Type:             "sonarr",
+		AllowedEndpoints: map[string]string{"summary": "/api/v3/queue/status", "series": "/api/v3/series"},
+		AuthScheme:       "x-api-key",
+		DefaultTTL:       60 * time.Second,
+		Fields: []config.WidgetFieldSpec{
+			{Label: "Queue", Path: "totalCount"},
+			{Label: "Warnings", Path: "warnings"},
+			{Label: "Errors", Path: "errors"},
+		},
+	},
+	"radarr": {
+		Type:             "radarr",
+		AllowedEndpoints: map[string]string{"summary": "/api/v3/queue/status", "movies": "/api/v3/movie"},
+		AuthScheme:       "x-api-key",
+		DefaultTTL:       60 * time.Second,
+		Fields: []config.WidgetFieldSpec{
+			{Label: "Queue", Path: "totalCount"},
+			{Label: "Warnings", Path: "warnings"},
+			{Label: "Errors", Path: "errors"},
+		},
+	},
+	"jellyfin": {
+		Type:             "jellyfin",
+		AllowedEndpoints: map[string]string{"summary": "/System/Info", "sessions": "/Sessions"},
+		AuthScheme:       "header:X-Emby-Token",
+		DefaultTTL:       20 * time.Second,
+		Fields: []config.WidgetFieldSpec{
+			{Label: "Server", Path: "ServerName"},
+			{Label: "Version", Path: "Version"},
+		},
+	},
+	"plex": {
+		Type:             "plex",
+		AllowedEndpoints: map[string]string{"summary": "/status/sessions"},
+		AuthScheme:       "header:X-Plex-Token",
+		DefaultTTL:       20 * time.Second,
+		Fields: []config.WidgetFieldSpec{
+			{Label: "Streams", Path: "MediaContainer.size"},
+		},
+	},
+	"prometheus": {
+		Type:             "prometheus",
+		AllowedEndpoints: map[string]string{"summary": "/api/v1/query"},
+		AuthScheme:       "bearer",
+		DefaultTTL:       30 * time.Second,
+		Fields: []config.WidgetFieldSpec{
+			{Label: "Status", Path: "status"},
+			{Label: "Value", Path: "data.result.0.value.1"},
+		},
+	},
+	"http-json": {
+		Type:             "http-json",
+		AllowedEndpoints: map[string]string{"summary": ""},
+		AuthScheme:       "bearer",
+		DefaultTTL:       30 * time.Second,
+	},
+}
+
+// Service executes declarative widgets, system stats, ping, feeds, meme cadence, and Moorage/Docker widgets.
+type Service struct {
+	cache   *EngineCache
+	dataDir string
+	memes   *MemeService
+}
+
+// NewService creates a widget execution Service.
+func NewService(dataDir string) *Service {
+	c := NewEngineCache(DefaultCacheEntries)
+	return &Service{
+		cache:   c,
+		dataDir: dataDir,
+		memes:   NewMemeService(dataDir, c),
+	}
+}
+
+// Meme returns the meme cadence sub-service.
+func (s *Service) Meme() *MemeService {
+	return s.memes
+}
+
+// EvaluateWidget runs a widget strictly from its server-side config (never trusting client URLs).
+func (s *Service) EvaluateWidget(ctx context.Context, cfg *config.DeckConfig, secrets *config.Secrets, board *config.BoardSpec, item *config.ItemConfig, force bool) CacheResult {
+	if item == nil || item.Widget == nil {
+		return CacheResult{Error: "item has no widget"}
+	}
+	w := item.Widget
+	ttl := parseDurationOr(w.Refresh, 30*time.Second)
+
+	switch w.Type {
+	case "server-stats":
+		return s.cache.GetOrFetch(ctx, "widget:"+board.Slug+":"+item.ID+":sys", parseDurationOr(w.Refresh, 15*time.Second), force, func(ctx context.Context) (any, error) {
+			return CollectSysStats(ctx)
+		})
+	case "ping":
+		target := w.URL
+		if target == "" {
+			target = item.Ping
+		}
+		if target == "" {
+			target = item.Href
+		}
+		return s.cache.GetOrFetch(ctx, "widget:"+board.Slug+":"+item.ID+":ping", ttl, force, func(ctx context.Context) (any, error) {
+			return s.runPing(ctx, target)
+		})
+	case "docker-containers":
+		return s.cache.GetOrFetch(ctx, "widget:"+board.Slug+":"+item.ID+":docker", parseDurationOr(w.Refresh, 30*time.Second), force, func(ctx context.Context) (any, error) {
+			return discovery.CollectContainers(ctx, cfg, secrets)
+		})
+	case "moorage":
+		return s.cache.GetOrFetch(ctx, "widget:"+board.Slug+":"+item.ID+":moorage", parseDurationOr(w.Refresh, 30*time.Second), force, func(ctx context.Context) (any, error) {
+			return s.fetchMoorageWidget(ctx, cfg, secrets, w)
+		})
+	case "rss", "releases", "weather", "calendar", "search":
+		return s.evalFeedWidget(ctx, board.Slug, item.ID, w, secrets, force)
+	case "meme":
+		return s.memes.GetActive(ctx, board.Slug, item.ID, w, force)
+	default:
+		return s.evalDeclarative(ctx, board.Slug, item.ID, w, secrets, "summary", force)
+	}
+}
+
+// ProxyAllowedEndpoint validates endpointKey against the widget's server-side allowlist and returns raw JSON.
+func (s *Service) ProxyAllowedEndpoint(ctx context.Context, secrets *config.Secrets, boardSlug string, item *config.ItemConfig, endpointKey string) CacheResult {
+	if item == nil || item.Widget == nil {
+		return CacheResult{Error: "widget not configured"}
+	}
+	return s.evalDeclarative(ctx, boardSlug, item.ID, item.Widget, secrets, endpointKey, false)
+}
+
+func (s *Service) evalDeclarative(ctx context.Context, boardSlug, itemID string, w *config.WidgetConfig, secrets *config.Secrets, endpointKey string, force bool) CacheResult {
+	spec, ok := builtinSpecs[w.Type]
+	if !ok {
+		return CacheResult{Error: fmt.Sprintf("unsupported widget type %q", w.Type)}
+	}
+	epPath, allowed := spec.AllowedEndpoints[endpointKey]
+	if !allowed {
+		return CacheResult{Error: fmt.Sprintf("endpoint %q is not allowlisted for %s", endpointKey, w.Type)}
+	}
+
+	rawURL, missing := config.InterpolateString(w.URL, secrets, nil)
+	if len(missing) > 0 {
+		return CacheResult{Error: "missing configuration values: " + strings.Join(missing, ", ")}
+	}
+	if strings.TrimSpace(rawURL) == "" {
+		return CacheResult{Error: "widget url is required"}
+	}
+
+	ttl := spec.DefaultTTL
+	if w.Refresh != "" {
+		ttl = parseDurationOr(w.Refresh, ttl)
+	}
+
+	cacheKey := fmt.Sprintf("proxy:%s:%s:%s", boardSlug, itemID, endpointKey)
+	return s.cache.GetOrFetch(ctx, cacheKey, ttl, force, func(ctx context.Context) (any, error) {
+		targetURL, err := joinSafeURL(rawURL, epPath)
+		if err != nil {
+			return nil, err
+		}
+		if w.Type == "prometheus" {
+			if q, ok := w.Options["query"].(string); ok && q != "" {
+				u, _ := url.Parse(targetURL)
+				qs := u.Query()
+				qs.Set("query", q)
+				u.RawQuery = qs.Encode()
+				targetURL = u.String()
+			}
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/json")
+		if err := applyWidgetAuth(req, spec.AuthScheme, w, secrets); err != nil {
+			return nil, err
+		}
+
+		body, _, status, err := s.cache.FetchLimited(ctx, req, MaxUpstreamBodyBytes)
+		if err != nil {
+			return nil, sanitizeProxyError(err)
+		}
+		if status < 200 || status >= 300 {
+			return nil, fmt.Errorf("upstream returned HTTP %d", status)
+		}
+
+		fields := w.Fields
+		if len(fields) == 0 {
+			fields = spec.Fields
+		}
+		if len(fields) > 0 && gjson.ValidBytes(body) {
+			metrics := extractGJSONMetrics(body, fields)
+			return map[string]any{"metrics": metrics}, nil
+		}
+		var parsed any
+		if json.Unmarshal(body, &parsed) == nil {
+			return parsed, nil
+		}
+		return map[string]any{"raw": string(body)}, nil
+	})
+}
+
+func (s *Service) runPing(ctx context.Context, rawURL string) (any, error) {
+	if strings.TrimSpace(rawURL) == "" {
+		return nil, errors.New("no ping url")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil, errors.New("invalid ping url scheme")
+	}
+	start := time.Now()
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.cache.client.Do(req)
+	if err != nil {
+		// Retry once with GET in case upstream rejects HEAD.
+		reqGet, _ := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+		resp, err = s.cache.client.Do(reqGet)
+		if err != nil {
+			return map[string]any{"up": false, "latency_ms": 0, "status": 0}, nil
+		}
+	}
+	_ = resp.Body.Close()
+	ms := time.Since(start).Milliseconds()
+	return map[string]any{
+		"up":         resp.StatusCode < 500,
+		"status":     resp.StatusCode,
+		"latency_ms": ms,
+	}, nil
+}
+
+func (s *Service) fetchMoorageWidget(ctx context.Context, cfg *config.DeckConfig, secrets *config.Secrets, w *config.WidgetConfig) (any, error) {
+	sock := w.Socket
+	rawURL := w.URL
+	tok := w.Token
+	if cfg != nil && cfg.Discovery.Moorage != nil {
+		if sock == "" {
+			sock = cfg.Discovery.Moorage.SocketPath
+		}
+		if rawURL == "" {
+			rawURL = cfg.Discovery.Moorage.URL
+		}
+		if tok == "" {
+			tok = cfg.Discovery.Moorage.Token
+		}
+	}
+	sock, _ = config.InterpolateString(sock, secrets, nil)
+	rawURL, _ = config.InterpolateString(rawURL, secrets, nil)
+	tok, _ = config.InterpolateString(tok, secrets, nil)
+	return discovery.FetchMoorageSummary(ctx, sock, rawURL, tok)
+}
+
+func applyWidgetAuth(req *http.Request, scheme string, w *config.WidgetConfig, secrets *config.Secrets) error {
+	apiKey, missing1 := config.InterpolateString(w.APIKey, secrets, nil)
+	tok, missing2 := config.InterpolateString(w.Token, secrets, nil)
+	user, missing3 := config.InterpolateString(w.Username, secrets, nil)
+	pass, missing4 := config.InterpolateString(w.Password, secrets, nil)
+	missing := append(append(missing1, missing2...), append(missing3, missing4...)...)
+	if len(missing) > 0 {
+		return fmt.Errorf("missing secret/env: %s", strings.Join(missing, ", "))
+	}
+
+	cred := apiKey
+	if cred == "" {
+		cred = tok
+	}
+	switch {
+	case scheme == "x-api-key" && cred != "":
+		req.Header.Set("X-Api-Key", cred)
+	case scheme == "bearer" && cred != "":
+		req.Header.Set("Authorization", "Bearer "+cred)
+	case scheme == "query-auth" && cred != "":
+		q := req.URL.Query()
+		q.Set("auth", cred)
+		req.URL.RawQuery = q.Encode()
+	case scheme == "basic" && (user != "" || pass != ""):
+		enc := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+		req.Header.Set("Authorization", "Basic "+enc)
+	case strings.HasPrefix(scheme, "header:") && cred != "":
+		req.Header.Set(strings.TrimPrefix(scheme, "header:"), cred)
+	}
+	for hk, hv := range w.Headers {
+		val, _ := config.InterpolateString(hv, secrets, nil)
+		req.Header.Set(hk, val)
+	}
+	return nil
+}
+
+func extractGJSONMetrics(body []byte, fields []config.WidgetFieldSpec) []MetricItem {
+	out := make([]MetricItem, 0, len(fields))
+	for _, f := range fields {
+		val := "-"
+		for _, alt := range strings.Split(f.Path, "|") {
+			res := gjson.GetBytes(body, strings.TrimSpace(alt))
+			if res.Exists() {
+				val = res.String()
+				break
+			}
+		}
+		out = append(out, MetricItem{Label: f.Label, Value: val, Unit: f.Unit})
+	}
+	return out
+}
+
+func joinSafeURL(baseRaw, epPath string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(baseRaw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", errors.New("invalid widget base url")
+	}
+	if epPath == "" {
+		return u.String(), nil
+	}
+	ep, err := url.Parse(epPath)
+	if err != nil {
+		return "", err
+	}
+	u.Path = path.Clean(strings.TrimRight(u.Path, "/") + "/" + strings.TrimLeft(ep.Path, "/"))
+	if ep.RawQuery != "" {
+		q := u.Query()
+		for k, vs := range ep.Query() {
+			for _, v := range vs {
+				q.Set(k, v)
+			}
+		}
+		u.RawQuery = q.Encode()
+	}
+	return u.String(), nil
+}
+
+func sanitizeProxyError(err error) error {
+	if err == nil {
+		return nil
+	}
+	// Strip potential query credentials from net/url error strings.
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Errorf("%s failed: %v", ue.Op, ue.Err)
+	}
+	return err
+}
+
+func parseDurationOr(s string, d time.Duration) time.Duration {
+	if strings.TrimSpace(s) == "" {
+		return d
+	}
+	parsed, err := time.ParseDuration(strings.TrimSpace(s))
+	if err != nil || parsed <= 0 {
+		return d
+	}
+	return parsed
+}

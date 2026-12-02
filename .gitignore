@@ -1,0 +1,11 @@
+.devmap/
+/deck
+/deck.exe
+/data/
+/secrets.yaml
+/deck.db
+/deck.db-wal
+/deck.db-shm
+/web/node_modules/
+/internal/web/dist/
+*.bak

@@ -1,0 +1,169 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { api, type BootstrapResponse, type BoardPayload, type BoardSummary, type ThemeConfig } from "./lib/api";
+  import BoardView from "./components/BoardView.svelte";
+
+  let boot = $state<BootstrapResponse | null>(null);
+  let boards = $state<BoardSummary[]>([]);
+  let activeSlug = $state("main");
+  let board = $state<BoardPayload | null>(null);
+
+  let editMode = $state(false);
+  let settingsOpen = $state(false);
+  let loginOpen = $state(false);
+  let cssVersion = $state("1");
+
+  // Lazy-loaded chunks (zero edit/admin/codemirror JS loaded in View Mode)
+  let OnboardingComp = $state<typeof import("./components/OnboardingWizard.svelte").default | null>(null);
+  let EditModeComp = $state<typeof import("./components/EditModeOverlay.svelte").default | null>(null);
+  let SettingsComp = $state<typeof import("./components/SettingsModal.svelte").default | null>(null);
+  let LoginComp = $state<typeof import("./components/LoginModal.svelte").default | null>(null);
+
+  function applyTheme(t?: ThemeConfig) {
+    const preset = t?.preset || "calm";
+    const modeRaw = t?.mode || "dark";
+    const mode = modeRaw === "system" ? (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : modeRaw;
+    const root = document.documentElement;
+    root.setAttribute("data-preset", preset);
+    root.setAttribute("data-mode", mode);
+    root.setAttribute("data-low-power", t?.low_power ? "true" : "false");
+    if (t?.accent) {
+      root.style.setProperty("--compass", t.accent);
+    }
+    if (t?.tokens) {
+      for (const [k, v] of Object.entries(t.tokens)) {
+        if (k.startsWith("--")) root.style.setProperty(k, v);
+      }
+    }
+  }
+
+  function injectCustomCSS() {
+    const nocss = new URLSearchParams(window.location.search).get("nocss") === "1";
+    if (nocss) return;
+    let link = document.getElementById("deck-custom-css") as HTMLLinkElement | null;
+    if (!link) {
+      link = document.createElement("link");
+      link.id = "deck-custom-css";
+      link.rel = "stylesheet";
+      document.head.appendChild(link);
+    }
+    link.href = `/api/custom.css?v=${cssVersion}`;
+  }
+
+  async function refreshAll(requestedSlug?: string) {
+    const b = await api<BootstrapResponse>("/api/bootstrap");
+    boot = b;
+    if (!b.initialized) {
+      if (!OnboardingComp) {
+        OnboardingComp = (await import("./components/OnboardingWizard.svelte")).default;
+      }
+      return;
+    }
+    applyTheme(b.theme);
+    injectCustomCSS();
+
+    const list = await api<BoardSummary[]>("/api/boards");
+    boards = list || [];
+    const pathMatch = window.location.pathname.match(/^\/b\/([a-z0-9-]+)/);
+    const slug = requestedSlug || pathMatch?.[1] || boards[0]?.slug || "main";
+    activeSlug = slug;
+
+    const qs = window.location.search;
+    try {
+      board = await api<BoardPayload>(`/api/boards/${encodeURIComponent(slug)}${qs}`);
+    } catch {
+      board = null;
+    }
+  }
+
+  async function enterEdit() {
+    if (!EditModeComp) {
+      EditModeComp = (await import("./components/EditModeOverlay.svelte")).default;
+    }
+    editMode = true;
+  }
+
+  async function openSettings() {
+    if (!SettingsComp) {
+      SettingsComp = (await import("./components/SettingsModal.svelte")).default;
+    }
+    settingsOpen = true;
+  }
+
+  async function openLogin() {
+    if (!LoginComp) {
+      LoginComp = (await import("./components/LoginModal.svelte")).default;
+    }
+    loginOpen = true;
+  }
+
+  async function logout() {
+    await api("/api/auth/logout", { method: "POST" });
+    editMode = false;
+    await refreshAll(activeSlug);
+  }
+
+  onMount(() => {
+    refreshAll();
+    const es = new EventSource("/api/events");
+    es.addEventListener("config", () => {
+      if (!editMode) refreshAll(activeSlug);
+    });
+    es.addEventListener("css", (ev) => {
+      cssVersion = String((ev as MessageEvent).data || Date.now());
+      injectCustomCSS();
+    });
+    return () => es.close();
+  });
+</script>
+
+{#if !boot}
+  <div style="padding:32px;color:var(--haze);">Loading Deck...</div>
+{:else if !boot.initialized && OnboardingComp}
+  <OnboardingComp needsSetupToken={Boolean(boot.needs_setup_token)} onComplete={() => refreshAll()} />
+{:else if boot.initialized}
+  {#if boot.config_error}
+    <div style="background:var(--adrift-wash);color:var(--adrift-text);padding:10px 18px;font-size:13px;">
+      YAML error ({boot.config_error.file}:{boot.config_error.line || 1}): {boot.config_error.message} — serving last valid configuration.
+    </div>
+  {/if}
+
+  {#if editMode && board && EditModeComp}
+    <EditModeComp
+      {board}
+      onSaved={() => { editMode = false; refreshAll(activeSlug); }}
+      onCancel={() => (editMode = false)}
+    />
+  {:else}
+    <BoardView
+      {boards}
+      {board}
+      actor={boot.actor || { subject: "", role: "anonymous", authenticated: false }}
+      authMode={boot.auth_mode || "edit-only"}
+      {activeSlug}
+      onSelectBoard={(slug) => { window.history.pushState({}, "", `/b/${slug}`); refreshAll(slug); }}
+      onEnterEdit={enterEdit}
+      onOpenSettings={openSettings}
+      onOpenLogin={openLogin}
+      onLogout={logout}
+    />
+  {/if}
+
+  {#if settingsOpen && SettingsComp}
+    <SettingsComp
+      revision={boot.revision || ""}
+      theme={boot.theme || {}}
+      onUpdated={() => refreshAll(activeSlug)}
+      onClose={() => (settingsOpen = false)}
+    />
+  {/if}
+
+  {#if loginOpen && LoginComp}
+    <LoginComp
+      oidcEnabled={Boolean(boot.oidc_enabled)}
+      passkeysEnabled={Boolean(boot.passkeys_enabled)}
+      onSuccess={() => { loginOpen = false; refreshAll(activeSlug); }}
+      onClose={() => (loginOpen = false)}
+    />
+  {/if}
+{/if}
