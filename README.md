@@ -21,9 +21,6 @@ services:
     restart: unless-stopped
     ports:
       - "8090:8090"
-    environment:
-      DECK_LISTEN: ":8090"
-      DECK_DATA_DIR: "/data"
     volumes:
       - ./data:/data
       - /var/run/docker.sock:/var/run/docker.sock:ro
