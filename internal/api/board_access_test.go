@@ -80,7 +80,19 @@ auth:
 				t.Fatalf("anonymous must not get edit_access: %s", rec.Body.String())
 			}
 
-			if rec := do("", "GET", "/api/admin/discovery/containers", ""); rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
+			// Auto height is written, and gone again once switched off.
+			for _, fit := range []string{"true", "false"} {
+				body := `{"revision":"` + cfgMgr.Snapshot().Revision + `","groups":[{"name":"A","items":[{"id":"t1","name":"T","fit":` + fit + `}]}]}`
+				if rec := do("admins", "PUT", "/api/boards/main/layout", body); rec.Code != http.StatusOK {
+					t.Fatalf("layout save: %d %s", rec.Code, rec.Body.String())
+				}
+				saved, err := os.ReadFile(filepath.Join(dir, "deck.yaml"))
+				if err != nil || strings.Contains(string(saved), "fit: true") != (fit == "true") {
+					t.Fatalf("fit=%s not reflected in YAML: %v\n%s", fit, err, saved)
+				}
+			}
+
+			if rec := do("", "GET", "/api/admin/discovery/containers", "");rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
 				t.Fatalf("anonymous container list: got %d %s", rec.Code, rec.Body.String())
 			}
 			if rec := do("editors", "GET", "/api/admin/discovery/containers", ""); rec.Code != http.StatusOK {

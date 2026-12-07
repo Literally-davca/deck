@@ -42,6 +42,7 @@ Every tile in Widget Studio shares these core controls:
 | **Icon & Icon Color** | No | Pick from Dashboard Icons, Material Design Icons (`mdi:*`), Emoji (`emoji:*`), or upload SVG/PNG/WebP/ICO. |
 | **Tile Style & Accent** | No | `card` (default) or compact `button` (Home Assistant / Mushroom style) with optional custom accent color. |
 | **Size (`W × H`) & Bounds** | No | Grid width (`1–24` cols) and row span (`1–12`). Leave `min`/`max` at `0` for template defaults. |
+| **Auto height** | No | The tile is as tall as its content (useful for memes). Pick **Auto** here, **Fit content** in the tile panel, **Auto height** on a group, or **⋯ → Auto height for all tiles**. |
 | **Docker Container Badge** | No | Container name (e.g. `jellyfin`) to display a live running/CPU badge when Docker discovery is enabled. |
 | **Refresh Interval** | No | Override cache TTL (e.g. `15s`, `1m`, `5m`). Leave empty for each widget's built-in default. |
 | **Hide on Mobile** | No | Hides the tile on narrow screens (`< 640px`). |

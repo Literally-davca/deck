@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { dismiss } from "../lib/dismiss";
   import { onMount, untrack } from "svelte";
   import { EditorState } from "@codemirror/state";
   import { EditorView, lineNumbers } from "@codemirror/view";
@@ -696,7 +697,7 @@
   });
 </script>
 
-<div class="settings-page" role="dialog" aria-modal="true" aria-label="Deck Settings">
+<div class="settings-page" role="dialog" aria-modal="true" aria-label="Deck Settings" use:dismiss={{ close: onClose, escOnly: true, guard: true }}>
   <header class="sp-topbar">
     <div style="display:flex;align-items:center;gap:12px;">
       <button type="button" class="btn btn-secondary" onclick={requestCloseSettings}>← Back to dashboard</button>

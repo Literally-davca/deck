@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { rowTrack } from "../lib/grid";
   import { untrack } from "svelte";
   import {
     api,
@@ -156,7 +157,7 @@
         ? board.max_width
         : "var(--container-max)"
   );
-  const rowHeightCSS = $derived(board?.row_height_px && board.row_height_px > 0 ? `${board.row_height_px}px` : "auto");
+  const rowHeightCSS = $derived(rowTrack(board?.row_height_px));
 
   const filteredStandalone = $derived.by(() => {
     if (!board?.items) return [];

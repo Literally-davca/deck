@@ -25,6 +25,7 @@
   } from "../lib/templates";
   import { describeError } from "../lib/health";
   import { sizeOptions } from "../lib/grid";
+  import { dismiss } from "../lib/dismiss";
   import IconPicker from "./IconPicker.svelte";
   import WidgetCard from "./WidgetCard.svelte";
 
@@ -85,6 +86,13 @@
   let cardColor = $state(initIt?.color || "");
   let w = $state(initIt?.w || 3);
   let h = $state(initIt?.h || 1);
+  let fit = $state(Boolean(initIt?.fit));
+
+  // "192.168.1.5:8090" is what people type; the server needs a scheme.
+  const serviceURL = () => {
+    const u = widgetURL.trim();
+    return !u || u.includes("://") || u.startsWith("/") || u.startsWith("${") ? u : `http://${u}`;
+  };
   let minW = $state(initIt?.min_w || 0);
   let maxW = $state(initIt?.max_w || 0);
   let minH = $state(initIt?.min_h || 0);
@@ -514,7 +522,7 @@
 
       widget = {
         type: widgetType,
-        url: widgetURL.trim() || undefined,
+        url: serviceURL() || undefined,
         socket: widgetType === "moorage" ? (widgetSocket.trim() || undefined) : (widgetType === initIt?.widget?.type ? initIt?.widget?.socket : undefined),
         refresh: widgetRefresh.trim() || undefined,
         ...(widgetType === "action" ? { method: actionMethod } : {}),
@@ -601,6 +609,7 @@
       max_h: maxH > 0 ? maxH : undefined,
       w,
       h,
+      fit: fit || undefined,
       x: initIt?.x || undefined,
       y: initIt?.y || undefined,
       widget,
@@ -613,17 +622,17 @@
       return true;
     }
     if (widgetType === "tabs") return tabsList.length > 0;
-    if (widgetType === "moorage") return Boolean(widgetSocket.trim()) || /^https?:\/\/[^/\s]+/.test(widgetURL.trim());
+    if (widgetType === "moorage") return Boolean(widgetSocket.trim()) || /^https?:\/\/[^/\s]+/.test(serviceURL());
     if (widgetType === "tailscale") return secretMode !== "none";
     if (widgetType === "home-assistant") return haEntityID.trim().length > 2;
     if (widgetType === "releases") return releasesRepo.trim().includes("/");
     if (widgetType === "meme") {
       if (memeSource === "rss" || memeSource === "json" || memeSource === "lemmy") {
-        return /^https?:\/\/.+/.test(widgetURL.trim());
+        return /^https?:\/\/.+/.test(serviceURL());
       }
       return true;
     }
-    return /^https?:\/\/[^/\s]+/.test(widgetURL.trim());
+    return /^https?:\/\/[^/\s]+/.test(serviceURL());
   }
 
   let abortCtrl: AbortController | null = null;
@@ -758,7 +767,7 @@
   </span>
 {/snippet}
 
-<div class="studio-backdrop" role="dialog" aria-modal="true" aria-label={isEditing ? "Edit Widget" : "Add Widget"}>
+<div class="studio-backdrop" use:dismiss={{ close: onClose, guard: true }} role="dialog" aria-modal="true" aria-label={isEditing ? "Edit Widget" : "Add Widget"}>
   <div class="card studio-shell" class:gallery-size={step === "gallery"}>
     <header class="studio-head">
       <div style="display:flex;align-items:center;gap:10px;">
@@ -795,7 +804,7 @@
       <div class="gallery-body">
         <div class="gallery-filters">
           <!-- svelte-ignore a11y_autofocus -->
-          <input class="input g-search" bind:value={searchQuery} autofocus placeholder="What do you want to add? e.g. sonarr, dns, photos" aria-label="Find a service or widget" />
+          <input class="input g-search" bind:value={searchQuery} data-no-guard autofocus placeholder="What do you want to add? e.g. sonarr, dns, photos" aria-label="Find a service or widget" />
           {#if suggestions.length > 0 && !searchQuery.trim()}
             <div class="found">
               <h4>Found on your network</h4>
@@ -892,8 +901,9 @@
               <span class="lbl-caps">Height & style</span>
               <div class="seg-row">
                 {#each [1, 2, 3] as hv}
-                  <button type="button" class="seg-btn" class:active={h === hv} aria-pressed={h === hv} onclick={() => (h = hv)}>{hv === 1 ? "1 row" : `${hv} rows`}</button>
+                  <button type="button" class="seg-btn" class:active={!fit && h === hv} aria-pressed={!fit && h === hv} onclick={() => { h = hv; fit = false; }}>{hv === 1 ? "1 row" : `${hv} rows`}</button>
                 {/each}
+                <button type="button" class="seg-btn" class:active={fit} aria-pressed={fit} title="As tall as the content" onclick={() => (fit = true)}>Auto</button>
                 <button type="button" class="seg-btn" class:active={styleMode === "card"} onclick={() => (styleMode = "card")}>Card</button>
                 <button type="button" class="seg-btn" class:active={styleMode === "button"} onclick={() => (styleMode = "button")}>Button</button>
               </div>
@@ -1425,9 +1435,11 @@
                     <div class="test-bad">
                       <strong>{e.title}</strong>
                       <span>
-                        {secretMode === "keep" && e.title === "Sign-in was rejected"
-                          ? "The test only uses what you type here. Paste the credential again to test it."
-                          : e.hint}
+                        {secretMode === "keep" && (e.title === "Sign-in was rejected" || e.title === "Setup isn't finished")
+                          ? "The test only uses what you type here. Type the credential again to test it."
+                          : /\/\/(localhost|127\.0\.0\.1)([:/]|$)/.test(serviceURL()) && e.title === "Can't reach the service"
+                            ? "If Deck runs in Docker, localhost means the Deck container. Use the server's IP address."
+                            : e.hint}
                       </span>
                       <details><summary>Technical details</summary><code class="mono">{previewError}</code></details>
                     </div>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { dismiss } from "../lib/dismiss";
   import { onMount } from "svelte";
   import { api, type CustomIconInfo } from "../lib/api";
   import {
@@ -103,6 +104,7 @@
   </div>
 
   {#if open}
+    <span hidden use:dismiss={{ close: () => (open = false), escOnly: true }}></span>
     <div class="card ip-drawer">
       <div class="ip-tabs">
         <button type="button" class="btn btn-ghost" class:active={tab === "uploads"} onclick={() => (tab = "uploads")}>My Uploads ({customIcons.length})</button>

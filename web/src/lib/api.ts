@@ -104,6 +104,7 @@ export interface ItemConfig {
   max_h?: number;
   w?: number;
   h?: number;
+  fit?: boolean;
   x?: number;
   y?: number;
   discovered?: boolean;

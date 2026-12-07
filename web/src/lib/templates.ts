@@ -160,6 +160,7 @@ export function templateIdForImage(image: string): string {
 
 // Where each service hides its credential.
 export const CREDENTIAL_HELP: Record<string, string> = {
+  beszel: "Use the email and password you sign in to Beszel with. You don't need a token.",
   sonarr: "In Sonarr: Settings → General → API Key.",
   radarr: "In Radarr: Settings → General → API Key.",
   prowlarr: "In Prowlarr: Settings → General → API Key.",
@@ -526,7 +527,7 @@ export const WIDGET_TEMPLATES: WidgetTemplate[] = [
     maxH: 3,
     widgetType: "moorage",
     defaultHref: "http://moorage.lan",
-    defaultWidgetURL: "http://moorage:8080",
+    defaultWidgetURL: "http://moorage:5080",
     defaultSecretHint: "moorage_token",
     sampleData: { summary: { hostsOnline: 3, hostsTotal: 3, stacksRunning: 14, stacksTotal: 14, updatesAvailable: 1 } },
   },
@@ -1195,9 +1196,10 @@ export function sampleDataForWidget(item: ItemConfig): Record<string, unknown> |
 export function sizeBoundsForItem(item: ItemConfig, maxCols = 12): SizeBounds {
   const tpl = WIDGET_TEMPLATES.find((t) => t.widgetType === (item.widget?.type || ""));
   const minW = item.min_w && item.min_w > 0 ? item.min_w : tpl?.minW ?? 2;
-  const maxW = Math.min(maxCols, item.max_w && item.max_w > 0 ? item.max_w : tpl?.maxW ?? maxCols);
+  // Template maximums made the resize handle stop for no visible reason; only the tile's own limit counts.
+  const maxW = Math.min(maxCols, item.max_w && item.max_w > 0 ? item.max_w : maxCols);
   const minH = item.min_h && item.min_h > 0 ? item.min_h : tpl?.minH ?? 1;
-  const maxH = item.max_h && item.max_h > 0 ? item.max_h : tpl?.maxH ?? 6;
+  const maxH = item.max_h && item.max_h > 0 ? item.max_h : 12;
   return {
     minW: Math.max(1, minW),
     maxW: Math.max(minW, maxW),

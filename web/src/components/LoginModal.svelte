@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { dismiss } from "../lib/dismiss";
   import { onMount, untrack } from "svelte";
   import { api } from "../lib/api";
   import { loginWithPasskey } from "../lib/webauthn";
@@ -73,7 +74,7 @@
   }
 </script>
 
-<div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Sign in">
+<div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Sign in" use:dismiss={onClose}>
   <form class="card modal-card" onsubmit={submitLogin}>
     <div class="modal-head">
       <h2>Sign in to Deck</h2>

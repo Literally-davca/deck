@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { dismiss } from "../lib/dismiss";
   import { onMount, untrack } from "svelte";
   import { api } from "../lib/api";
   import { EDIT_RULES, VIEW_RULES, editLevel, viewLevel, type EditLevel, type ViewLevel } from "../lib/access";
@@ -100,7 +101,7 @@
   }
 </script>
 
-<dialog bind:this={dialogEl} class="card share" aria-labelledby="share-title" onclose={onClose}>
+<dialog bind:this={dialogEl} class="card share" aria-labelledby="share-title" onclose={onClose} use:dismiss={onClose}>
   <form onsubmit={save}>
     <h3 id="share-title">Who can see “{title}”?</h3>
 
@@ -180,7 +181,7 @@
   .share {
     width: min(480px, calc(100vw - 24px));
     max-height: calc(100vh - 32px);
-    padding: 20px;
+    padding: 0;
     border: none;
     color: var(--foam);
     background: var(--pier);
@@ -192,6 +193,7 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
+    padding: 20px;
   }
   h3 {
     margin: 0;

@@ -204,6 +204,7 @@ type ItemConfig struct {
 	HideOnMobile bool          `yaml:"hide_on_mobile,omitempty" json:"hide_on_mobile,omitempty"`
 	W            int           `yaml:"w,omitempty" json:"w,omitempty"`
 	H            int           `yaml:"h,omitempty" json:"h,omitempty"`
+	Fit          bool          `yaml:"fit,omitempty" json:"fit,omitempty"` // height follows the content
 	MinW         int           `yaml:"min_w,omitempty" json:"min_w,omitempty"`
 	MaxW         int           `yaml:"max_w,omitempty" json:"max_w,omitempty"`
 	MinH         int           `yaml:"min_h,omitempty" json:"min_h,omitempty"`

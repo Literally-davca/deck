@@ -13,6 +13,40 @@ export function clampSpan(v: number | undefined, fallback = 3, max = 24): number
   return Math.max(1, Math.min(max, n));
 }
 
+export const ROW_UNIT_PX = 72;
+
+// "auto" rows made a tile's height setting invisible; give every row a floor.
+export function rowTrack(rowHeightPx: number | undefined): string {
+  return rowHeightPx && rowHeightPx > 0 ? `${rowHeightPx}px` : `minmax(${ROW_UNIT_PX}px, auto)`;
+}
+
+// Row height and gap of the grid an element sits in.
+export function rowMetrics(grid: Element): { row: number; gap: number } {
+  const cs = getComputedStyle(grid);
+  const row = Number(/([\d.]+)px/.exec(cs.gridAutoRows)?.[1]) || ROW_UNIT_PX;
+  return { row, gap: parseFloat(cs.rowGap) || 0 };
+}
+
+// Svelte action for auto-height tiles: reports how many rows the content needs.
+// The element must not stretch (align-self: start), or it would measure its own span.
+export function measureRows(node: HTMLElement, report: ((rows: number) => void) | null) {
+  let cb = report;
+  const measure = () => {
+    if (!cb || !node.parentElement) return;
+    const { row, gap } = rowMetrics(node.parentElement);
+    cb(Math.max(1, Math.ceil((node.offsetHeight + gap) / (row + gap))));
+  };
+  const observer = new ResizeObserver(measure);
+  observer.observe(node);
+  return {
+    update(next: ((rows: number) => void) | null) {
+      cb = next;
+      measure();
+    },
+    destroy: () => observer.disconnect(),
+  };
+}
+
 // Named widths instead of raw column counts.
 export function sizeOptions(cols: number): Array<{ label: string; w: number }> {
   const all = [
@@ -156,6 +190,16 @@ export class GridTransaction {
     if (recordUndo) this.snapshot();
     it.w = nextW;
     it.h = nextH;
+  }
+
+  // groupIdx undefined = every tile on the board.
+  setFit(fit: boolean, groupIdx?: number): void {
+    this.snapshot();
+    const lists = groupIdx === undefined ? [this.items, ...this.groups.map((g) => g.items || [])] : [this.listFor(groupIdx) || []];
+    for (const it of lists.flat()) {
+      if (fit) it.fit = true;
+      else delete it.fit;
+    }
   }
 
   togglePinItem(groupIdx: number, itemIdx: number, defaultX = 0, defaultY = 0): void {

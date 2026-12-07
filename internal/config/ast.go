@@ -1261,7 +1261,7 @@ var uiManagedItemKeys = map[string]bool{
 	"id": true, "name": true, "href": true, "icon": true, "icon_color": true, "style": true,
 	"color": true, "description": true, "container": true, "ping": true, "hide_on_mobile": true,
 	"min_w": true, "max_w": true, "min_h": true, "max_h": true, "w": true, "h": true,
-	"x": true, "y": true, "widget": true,
+	"x": true, "y": true, "widget": true, "fit": true,
 }
 
 var uiManagedWidgetKeys = map[string]bool{

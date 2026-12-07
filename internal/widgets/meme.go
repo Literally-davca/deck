@@ -183,7 +183,7 @@ func (m *MemeService) fetchCandidate(ctx context.Context, boardSlug, itemID stri
 		meta.MimeType = mime
 		meta.BucketKey = bucket
 		meta.FetchedAt = time.Now()
-		meta.ImageURL = fmt.Sprintf("/api/boards/%s/widgets/%s/image?b=%s", url.PathEscape(boardSlug), url.PathEscape(itemID), url.QueryEscape(bucket))
+		meta.ImageURL = memeImageURL(boardSlug, itemID, bucket, meta.FetchedAt)
 		return meta, nil
 	}
 	if lastErr == nil {
@@ -253,8 +253,13 @@ func (m *MemeService) pickLocal(boardSlug, itemID, bucket string) (MemeEntry, er
 		MimeType:  mime,
 		BucketKey: bucket,
 		FetchedAt: time.Now(),
-		ImageURL:  fmt.Sprintf("/api/boards/%s/widgets/%s/image?b=%s", url.PathEscape(boardSlug), url.PathEscape(itemID), url.QueryEscape(bucket)),
+		ImageURL:  memeImageURL(boardSlug, itemID, bucket, time.Now()),
 	}, nil
+}
+
+// v changes with every fetch: the browser keeps showing an <img> whose address did not change.
+func memeImageURL(boardSlug, itemID, bucket string, at time.Time) string {
+	return fmt.Sprintf("/api/boards/%s/widgets/%s/image?b=%s&v=%d", url.PathEscape(boardSlug), url.PathEscape(itemID), url.QueryEscape(bucket), at.UnixNano())
 }
 
 func (m *MemeService) fetchMemeAPI(ctx context.Context, w *config.WidgetConfig) (MemeEntry, string, error) {

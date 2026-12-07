@@ -737,6 +737,7 @@ type layoutItemInput struct {
 	HideOnMobile bool               `json:"hide_on_mobile"`
 	W            int                `json:"w"`
 	H            int                `json:"h"`
+	Fit          bool               `json:"fit"`
 	MinW         int                `json:"min_w"`
 	MaxW         int                `json:"max_w"`
 	MinH         int                `json:"min_h"`
@@ -834,6 +835,7 @@ func convertLayoutItem(it layoutItemInput, cleared map[string]map[string]bool, v
 		HideOnMobile: it.HideOnMobile,
 		W:            it.W,
 		H:            it.H,
+		Fit:          it.Fit,
 		MinW:         it.MinW,
 		MaxW:         it.MaxW,
 		MinH:         it.MinH,

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { dismiss } from "../lib/dismiss";
+  import { measureRows } from "../lib/grid";
   import { untrack } from "svelte";
   import { api, appendKioskToken, safeHref, type ContainerStatus, type ItemConfig, type WidgetConfig } from "../lib/api";
   import { assessTile, describeError, isMonitored } from "../lib/health";
@@ -237,14 +239,8 @@
   }
 
   $effect(() => {
-    if (previewMode) return;
-    const widgetType = item.widget?.type;
-    const widgetId = item.id;
-    const statusHost = String(item.widget?.options?.status_host || "");
-    if (widgetType && widgetId) {
-      void statusHost;
-      untrack(() => loadWidget(false));
-    }
+    if (previewMode || !loadKey) return;
+    untrack(() => loadWidget(false));
   });
 
   $effect(() => {
@@ -293,14 +289,6 @@
     return () => delete tileHealth[key];
   });
 
-  function handleWindowKey(ev: KeyboardEvent) {
-    if (ev.key === "Escape") {
-      lightboxOpen = false;
-      iframeLightbox = false;
-      confirmOpen = false;
-    }
-  }
-
   function submitWebSearch(ev: Event) {
     ev.preventDefault();
     const engine = typeof effectiveData?.engine === "string" ? effectiveData.engine : "https://duckduckgo.com/?q=";
@@ -311,6 +299,10 @@
 
   const colSpan = $derived(Math.max(1, Math.min(groupCols, item.w || 3)));
   const rowSpan = $derived(Math.max(1, Math.min(12, item.h || 1)));
+  // In the editor the wrapper does the fitting.
+  const autoFit = $derived(Boolean(item.fit) && !inEditWrapper && !previewMode);
+  let fitSpan = $state(0);
+  const loadKey = $derived(item.widget?.type && item.id ? `${item.id}|${item.widget.type}|${item.widget.options?.status_host || ""}` : "");
   const isPinned = $derived(Boolean((item.x && item.x > 0) || (item.y && item.y > 0)));
   const isButtonStyle = $derived(item.style === "button");
   const isActiveState = $derived(Boolean(effectiveData?.active));
@@ -326,7 +318,7 @@
   const tileStyle = $derived.by(() => {
     const parts: string[] = [];
     if (!inEditWrapper) {
-      parts.push(`--col-span:${colSpan}`, `--row-span:${rowSpan}`);
+      parts.push(`--col-span:${colSpan}`, `--row-span:${autoFit && fitSpan ? fitSpan : rowSpan}`);
       if (isPinned) {
         parts.push(`--pin-col:${Math.max(1, item.x || 1)}`, `--pin-row:${Math.max(1, item.y || 1)}`);
       }
@@ -338,7 +330,7 @@
   });
 </script>
 
-<svelte:window onkeydown={handleWindowKey} />
+
 
 <article
   class="card tile"
@@ -349,6 +341,8 @@
   class:in-edit={inEditWrapper}
   style={tileStyle}
   data-tile={inEditWrapper || previewMode ? undefined : item.id}
+  class:fit={Boolean(item.fit)}
+  use:measureRows={autoFit ? (rows) => (fitSpan = rows) : null}
   tabindex="-1"
 >
   <div class="tile-head">
@@ -749,7 +743,7 @@
 </article>
 
 {#if confirmOpen}
-  <div class="lightbox-backdrop" role="dialog" aria-modal="true" aria-label="Confirm action">
+  <div class="lightbox-backdrop" role="dialog" aria-modal="true" aria-label="Confirm action" use:dismiss={() => (confirmOpen = false)}>
     <div class="card confirm-card">
       <h3>Confirm {item.name}</h3>
       <p>{item.widget?.confirm_text || `Execute action on ${item.name}?`}</p>
@@ -762,7 +756,7 @@
 {/if}
 
 {#if lightboxOpen && item.widget?.type === "meme" && effectiveData}
-  <div class="lightbox-backdrop" role="dialog" aria-modal="true" aria-label="Meme Lightbox">
+  <div class="lightbox-backdrop" role="dialog" aria-modal="true" aria-label="Meme Lightbox" use:dismiss={() => (lightboxOpen = false)}>
     <div class="card lightbox-panel" bind:this={lightboxPanelEl} tabindex="-1">
       <div class="lightbox-head">
         <div>
@@ -790,7 +784,7 @@
 
 {#if iframeLightbox && item.widget?.type === "iframe"}
   {@const frameURL = safeHref(String(effectiveData?.url || item.widget.url || ""))}
-  <div class="lightbox-backdrop" role="dialog" aria-modal="true" aria-label={item.name}>
+  <div class="lightbox-backdrop" role="dialog" aria-modal="true" aria-label={item.name} use:dismiss={() => (iframeLightbox = false)}>
     <div class="card lightbox-panel" style="width:92vw;height:88vh;">
       <div class="lightbox-head">
         <strong>{item.name}</strong>
@@ -820,6 +814,26 @@
     flex-direction: column;
     gap: 10px;
     transition: box-shadow 150ms ease, transform 150ms ease;
+  }
+  .tile.fit {
+    align-self: start;
+  }
+  .tile.in-edit.fit {
+    height: auto;
+    min-height: 0;
+  }
+  .tile.fit .meme-box {
+    flex: none;
+  }
+  .tile.fit .meme-thumb-btn {
+    flex: none;
+    height: auto;
+    min-height: 0;
+  }
+  .tile.fit .meme-thumb {
+    position: static;
+    height: auto;
+    max-height: 70vh;
   }
   .tile.pinned {
     grid-column: var(--pin-col) / span var(--col-span, 3);
@@ -1117,6 +1131,7 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+    flex: 1;
   }
   .meme-thumb-btn {
     padding: 0;
@@ -1125,12 +1140,16 @@
     border-radius: 8px;
     overflow: hidden;
     cursor: zoom-in;
-    height: 150px;
+    position: relative;
+    flex: 1;
+    min-height: 150px;
   }
   .meme-thumb {
+    position: absolute;
+    inset: 0;
     width: 100%;
     height: 100%;
-    object-fit: cover;
+    object-fit: contain;
     display: block;
   }
   .meme-placeholder {

@@ -202,7 +202,7 @@ func (s *Service) getBeszelToken(ctx context.Context, baseURL, identity, passwor
 	}
 
 	payload, _ := json.Marshal(map[string]string{"identity": identity, "password": password})
-	var lastErr error
+	var lastErr, usersErr error
 	for _, ep := range []string{"/api/collections/users/auth-with-password", "/api/collections/_superusers/auth-with-password"} {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+ep, bytes.NewReader(payload))
 		if err != nil {
@@ -228,12 +228,33 @@ func (s *Service) getBeszelToken(ctx context.Context, baseURL, identity, passwor
 				return authResp.Token, nil
 			}
 		}
-		lastErr = fmt.Errorf("Beszel auth HTTP %d", resp.StatusCode)
+		lastErr = beszelAuthError(resp.StatusCode, b)
+		if usersErr == nil {
+			usersErr = lastErr
+		}
+	}
+	// The superuser attempt is a fallback; its answer says nothing about a normal account.
+	if usersErr != nil {
+		lastErr = usersErr
 	}
 	if lastErr == nil {
 		lastErr = errors.New("Beszel authentication failed")
 	}
 	return "", lastErr
+}
+
+func beszelAuthError(status int, body []byte) error {
+	switch {
+	case status == http.StatusUnauthorized && bytes.Contains(body, []byte("mfaId")):
+		return errors.New("Beszel asks for a second factor; use an account without MFA (HTTP 401)")
+	case status == http.StatusBadRequest:
+		return errors.New("Beszel rejected the sign-in: wrong email or password (HTTP 400)")
+	case status == http.StatusForbidden:
+		return errors.New("Beszel has password sign-in turned off (HTTP 403)")
+	case status == http.StatusNotFound:
+		return errors.New("no Beszel API at this address (HTTP 404)")
+	}
+	return fmt.Errorf("Beszel auth HTTP %d", status)
 }
 
 func (s *Service) fetchBeszelRecords(ctx context.Context, baseURL, token string) ([]byte, int, error) {

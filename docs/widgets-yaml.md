@@ -66,6 +66,7 @@ groups:
         hide_on_mobile: false
         w: 3              # width in columns (1..24)
         h: 1              # height in rows (1..12)
+        fit: false        # true: the tile is as tall as its content (h is ignored)
         min_w: 2          # optional resize bounds in Edit Mode
         max_w: 6
         min_h: 1

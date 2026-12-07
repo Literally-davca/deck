@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { dismiss } from "../lib/dismiss";
   import { onMount, untrack } from "svelte";
   import { EditorState } from "@codemirror/state";
   import { EditorView, lineNumbers, keymap } from "@codemirror/view";
@@ -194,8 +195,6 @@
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
       ev.preventDefault();
       saveYAML();
-    } else if (ev.key === "Escape" && fullscreen) {
-      requestClose();
     }
   }
 
@@ -253,6 +252,7 @@
   role="dialog"
   aria-modal={fullscreen}
   aria-label="YAML Editor"
+  use:dismiss={{ close: requestClose, escOnly: true }}
 >
   <div class="drawer-head">
     <div style="display:flex;align-items:center;gap:10px;min-width:0;">

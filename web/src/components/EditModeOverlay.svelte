@@ -2,7 +2,8 @@
   import { onMount, untrack } from "svelte";
   import { flip } from "svelte/animate";
   import { api, type BoardPayload, type ContainerStatus, type GroupConfig, type ItemConfig } from "../lib/api";
-  import { GridTransaction, clampSpan, groupColumns, sizeOptions } from "../lib/grid";
+  import { GridTransaction, clampSpan, groupColumns, measureRows, rowMetrics, rowTrack, sizeOptions } from "../lib/grid";
+  import { dismiss } from "../lib/dismiss";
   import { sizeBoundsForItem } from "../lib/templates";
   import WidgetCard from "./WidgetCard.svelte";
   import ShareDialog from "./ShareDialog.svelte";
@@ -154,7 +155,10 @@
 
   const prefersReduced =
     typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-  const flipDuration = $derived(lowPower || prefersReduced ? 0 : 210);
+  // Animating every pointer step of a resize makes the tiles wobble.
+  const flipDuration = $derived(lowPower || prefersReduced || resizingItemID ? 0 : 210);
+  let fitSpans = $state<Record<string, number>>({});
+  let lastSwapTarget = "";
 
   function renameGroup(gIdx: number, name: string) {
     if (!tx.groups[gIdx]) return;
@@ -219,15 +223,22 @@
   }
 
   function onTileDragOver(ev: DragEvent, targetGroupIdx: number, targetItem: ItemConfig) {
-    if (!draggingItemID || draggingItemID === targetItem.id) return;
+    if (!draggingItemID) return;
+    if (draggingItemID === targetItem.id) {
+      lastSwapTarget = "";
+      return;
+    }
     ev.preventDefault();
     ev.stopPropagation();
+    // A tile still sliding, or the one just swapped with, would swap straight back.
+    if (targetItem.id === lastSwapTarget || (ev.currentTarget as HTMLElement).getAnimations().length) return;
     const now = Date.now();
     if (now - lastSwapAt < 130) return;
     const from = findItemLoc(draggingItemID);
     const to = findItemLoc(targetItem.id);
     if (!from || !to) return;
     lastSwapAt = now;
+    lastSwapTarget = targetItem.id;
     dropTargetGroupIdx = targetGroupIdx;
     tx.moveItem(from.g, from.i, to.g, to.i, false);
     items = [...tx.items];
@@ -242,13 +253,18 @@
     }
     if (draggingGroupID && targetGroupIdx >= 0) {
       const targetGID = tx.groups[targetGroupIdx]?.id;
-      if (!targetGID || targetGID === draggingGroupID) return;
+      if (!targetGID || targetGID === draggingGroupID) {
+        lastSwapTarget = "";
+        return;
+      }
       ev.preventDefault();
+      if (targetGID === lastSwapTarget || (ev.currentTarget as HTMLElement).getAnimations().length) return;
       const now = Date.now();
       if (now - lastSwapAt < 160) return;
       const fromG = findGroupLoc(draggingGroupID);
       if (fromG !== -1 && fromG !== targetGroupIdx) {
         lastSwapAt = now;
+        lastSwapTarget = targetGID;
         tx.moveGroup(fromG, targetGroupIdx, false);
         groups = [...tx.groups];
       }
@@ -283,6 +299,7 @@
   }
 
   function finishDrag(msg = "") {
+    lastSwapTarget = "";
     if (draggingItemID || draggingGroupID) {
       tx.commitDrag();
       draggingItemID = null;
@@ -308,23 +325,27 @@
     const gridEl = handle.closest(".edit-grid") as HTMLElement | null;
     if (!gridEl) return;
 
-    const rect = gridEl.getBoundingClientRect();
-    const gap = 14;
-    const colPx = Math.max(24, (rect.width - gap * Math.max(0, colsInContainer - 1)) / colsInContainer);
-    const rowPx = boardRowHeightPx > 0 ? boardRowHeightPx : 108;
+    const cs = getComputedStyle(gridEl);
+    const colGap = parseFloat(cs.columnGap) || 0;
+    const inner = gridEl.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+    const colStep = (inner - colGap * Math.max(0, colsInContainer - 1)) / colsInContainer + colGap;
+    const { row, gap } = rowMetrics(gridEl);
     const startX = ev.clientX;
     const startY = ev.clientY;
     const startW = clampSpan(item.w, 3, colsInContainer);
-    const startH = clampSpan(item.h, 1, 12);
+    const startH = item.fit ? fitSpans[item.id] || 1 : clampSpan(item.h, 1, 12);
     const bounds = sizeBoundsForItem(item, colsInContainer);
 
     resizingItemID = item.id;
     tx.beginDrag();
 
     const onMove = (me: PointerEvent) => {
-      const dw = Math.round((me.clientX - startX) / (colPx + gap));
-      const dh = Math.round((me.clientY - startY) / (rowPx + gap));
-      tx.setItemSize(gIdx, iIdx, startW + dw, startH + dh, bounds, false);
+      const dw = Math.round((me.clientX - startX) / colStep);
+      const dh = Math.round((me.clientY - startY) / (row + gap));
+      const it = txItem(gIdx, iIdx);
+      // Dragging the height by hand turns auto height off; width alone keeps it.
+      if (it.fit && dh !== 0) delete it.fit;
+      tx.setItemSize(gIdx, iIdx, startW + dw, it.fit ? clampSpan(it.h, 1, 12) : startH + dh, bounds, false);
       items = [...tx.items];
       groups = [...tx.groups];
     };
@@ -584,7 +605,7 @@
         ? boardMaxWidth
         : "var(--container-max)"
   );
-  const autoRowsCSS = $derived(boardRowHeightPx > 0 ? `${boardRowHeightPx}px` : "auto");
+  const autoRowsCSS = $derived(rowTrack(boardRowHeightPx));
   const selected = $derived.by(() => {
     if (!selectedID) return null;
     const s = items.findIndex((it) => it.id === selectedID);
@@ -678,7 +699,7 @@
     >
       {#each items as item, iIdx (item.id)}
         {@const spanW = clampSpan(item.w, 3, boardCols)}
-        {@const spanH = clampSpan(item.h, 1, 12)}
+        {@const spanH = item.fit ? fitSpans[item.id] || 1 : clampSpan(item.h, 1, 12)}
         {@const isPinned = Boolean((item.x && item.x > 0) || (item.y && item.y > 0))}
         <div
           class="edit-tile"
@@ -687,6 +708,8 @@
           class:lifted={draggingItemID === item.id}
           class:resizing={resizingItemID === item.id}
           class:selected={selectedID === item.id}
+          class:fit={item.fit}
+          use:measureRows={item.fit ? (rows) => (fitSpans[item.id] = rows) : null}
           style={isPinned
             ? `grid-column: ${Math.max(1, item.x || 1)} / span ${spanW}; grid-row: ${Math.max(1, item.y || 1)} / span ${spanH};`
             : `grid-column: span ${spanW}; grid-row: span ${spanH};`}
@@ -768,6 +791,16 @@
           </div>
 
           <div class="eg-actions">
+            {#if group.items.length > 0}
+              {@const allFit = group.items.every((it) => it.fit)}
+              <button
+                type="button"
+                class="btn btn-ghost eg-btn"
+                aria-pressed={allFit}
+                title="Let every tile in this group be as tall as its content"
+                onclick={() => { tx.setFit(!allFit, gIdx); syncState(allFit ? "Fixed heights" : "Heights follow content"); }}
+              >{allFit ? "Auto height ✓" : "Auto height"}</button>
+            {/if}
             <button type="button" class="btn btn-ghost eg-btn" onclick={() => openAddStudio(gIdx)}>+ Tile</button>
             <button type="button" class="btn btn-danger eg-btn" onclick={() => handleRemoveGroup(gIdx)} aria-label="Remove group">×</button>
           </div>
@@ -780,7 +813,7 @@
         >
           {#each group.items as item, iIdx (item.id)}
             {@const spanW = clampSpan(item.w, 3, gCols)}
-            {@const spanH = clampSpan(item.h, 1, 12)}
+            {@const spanH = item.fit ? fitSpans[item.id] || 1 : clampSpan(item.h, 1, 12)}
             {@const isPinned = Boolean((item.x && item.x > 0) || (item.y && item.y > 0))}
             <div
               class="edit-tile"
@@ -789,6 +822,8 @@
               class:lifted={draggingItemID === item.id}
               class:resizing={resizingItemID === item.id}
           class:selected={selectedID === item.id}
+              class:fit={item.fit}
+              use:measureRows={item.fit ? (rows) => (fitSpans[item.id] = rows) : null}
               style={isPinned
                 ? `grid-column: ${Math.max(1, item.x || 1)} / span ${spanW}; grid-row: ${Math.max(1, item.y || 1)} / span ${spanH};`
                 : `grid-column: span ${spanW}; grid-row: span ${spanH};`}
@@ -817,7 +852,7 @@
 {#if selected && selectedBounds}
   {@const it = selected.item}
   {@const isPinned = Boolean((it.x && it.x > 0) || (it.y && it.y > 0))}
-  <aside class="card inspector" aria-label={`Settings for ${it.name}`}>
+  <aside class="card inspector" aria-label={`Settings for ${it.name}`} use:dismiss={{ close: () => (selectedID = ""), escOnly: true }}>
     <div class="ins-head">
       <h3>{it.name}</h3>
       <button type="button" class="btn btn-secondary" onclick={() => (selectedID = "")}>Done</button>
@@ -859,9 +894,16 @@
       <span>Height</span>
       <select
         class="input"
-        value={clampSpan(it.h, 1, 12)}
-        onchange={(e) => { tx.setItemSize(selected.g, selected.i, clampSpan(it.w, 3, selected.cols), Number(e.currentTarget.value), selectedBounds); syncState("Height changed"); }}
+        value={it.fit ? 0 : clampSpan(it.h, 1, 12)}
+        onchange={(e) => {
+          const rows = Number(e.currentTarget.value);
+          if (rows === 0) patchSelected({ fit: true });
+          else {
+            patchSelected({ fit: undefined, h: rows });
+          }
+        }}
       >
+        <option value={0}>Fit content</option>
         {#each Array.from({ length: selectedBounds.maxH - selectedBounds.minH + 1 }, (_, n) => n + selectedBounds.minH) as n}
           <option value={n}>{n === 1 ? "1 row" : `${n} rows`}</option>
         {/each}
@@ -921,6 +963,7 @@
     <button type="button" popovertarget="edit-more" popovertargetaction="hide" onclick={() => (shareOpen = true)}>Who can see this board</button>
   {/if}
   <button type="button" popovertarget="edit-more" popovertargetaction="hide" onclick={openBoardSettings}>Board layout</button>
+  <button type="button" popovertarget="edit-more" popovertargetaction="hide" onclick={() => { tx.setFit(true); syncState("All heights follow content"); showToast("Every tile now follows its content"); }}>Auto height for all tiles</button>
   <button type="button" popovertarget="edit-more" popovertargetaction="hide" onclick={toggleYAML}>{yamlOpen ? "Hide YAML" : "Edit as YAML"}</button>
 </div>
 
@@ -998,7 +1041,7 @@
 {/if}
 
 {#if boardSettingsOpen}
-  <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Board Settings">
+  <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Board Settings" use:dismiss={{ close: () => (boardSettingsOpen = false), guard: true }}>
     <form class="card modal-card" onsubmit={submitBoardSettings}>
       <h3>Board layout · <span class="mono">/b/{board.slug}</span></h3>
       <label class="f">
@@ -1051,7 +1094,7 @@
 {/if}
 
 {#if newBoardOpen}
-  <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Create new board">
+  <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Create new board" use:dismiss={{ close: () => (newBoardOpen = false), guard: true }}>
     <form class="card modal-card" onsubmit={submitNewBoard}>
       <h3>Create New Board</h3>
       <p class="hint">Adds a board tab (<code class="mono">/b/&lt;slug&gt;</code>) to <code class="mono">deck.yaml</code>.</p>
@@ -1427,9 +1470,17 @@
     background: transparent;
     color: var(--haze);
     cursor: nwse-resize;
-    font-size: 12px;
+    font-size: 14px;
     line-height: 1;
-    padding: 3px 4px;
+    min-width: 28px;
+    min-height: 28px;
+    display: grid;
+    place-items: end;
+    padding: 4px;
+    touch-action: none;
+  }
+  .edit-tile.fit {
+    align-self: start;
   }
   .et-resize-handle:hover {
     color: var(--compass-text);

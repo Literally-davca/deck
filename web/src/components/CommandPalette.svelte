@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { dismiss } from "../lib/dismiss";
   import { api, safeHref, type BoardPayload, type BoardSummary, type ItemConfig } from "../lib/api";
 
   interface Props {
@@ -151,19 +152,13 @@
 
   function onKey(ev: KeyboardEvent) {
     if (pendingConfirm) {
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        pendingConfirm = null;
-      } else if (ev.key === "Enter") {
+      if (ev.key === "Enter") {
         ev.preventDefault();
         confirmPending();
       }
       return;
     }
-    if (ev.key === "Escape") {
-      ev.preventDefault();
-      onClose();
-    } else if (ev.key === "ArrowDown") {
+    if (ev.key === "ArrowDown") {
       ev.preventDefault();
       activeIdx = Math.min(commands.length - 1, activeIdx + 1);
     } else if (ev.key === "ArrowUp") {
@@ -180,7 +175,7 @@
   });
 </script>
 
-<div class="pal-backdrop" role="dialog" aria-modal="true" aria-label="Command Palette">
+<div class="pal-backdrop" role="dialog" aria-modal="true" aria-label="Command Palette" use:dismiss={() => (pendingConfirm ? (pendingConfirm = null) : onClose())}>
   <div class="card pal-shell">
     <div class="pal-head">
       <input

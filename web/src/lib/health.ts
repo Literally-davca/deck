@@ -31,7 +31,7 @@ const ERROR_RULES: Array<[RegExp, ErrorText]> = [
     { title: "Sign-in was rejected", hint: "Check the API key or password.", fixable: true },
   ],
   [
-    /connection refused|no such host|no route to host|unreachable|timeout|timed out|deadline exceeded|dial |EOF|connection reset|failed to fetch/i,
+    /connection refused|no such host|lookup failed|no route to host|unreachable|timeout|timed out|deadline exceeded|dial |EOF|connection reset|failed to fetch/i,
     { title: "Can't reach the service", hint: "Check that it's running and that Deck can reach its address.", fixable: true },
   ],
   [
