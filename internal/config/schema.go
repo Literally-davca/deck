@@ -2,11 +2,30 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 )
 
-var validSlugRe = regexp.MustCompile(`^[a-z0-9-]+$`)
+var (
+	validSlugRe      = regexp.MustCompile(`^[a-z0-9-]+$`)
+	hrefVarRe        = regexp.MustCompile(`\$\{[A-Za-z0-9_.:-]+\}`)
+	validThemeKeyRe  = regexp.MustCompile(`^--[a-z0-9-]{1,48}$`)
+	unsafeCSSValueRe = regexp.MustCompile(`(?i)[;{}<>\\"'` + "`" + `]|url\s*\(|expression\s*\(|@import|javascript:|vbscript:`)
+)
+
+func isSafeThemeValue(v string) bool {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" || len(trimmed) > 120 {
+		return false
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return !unsafeCSSValueRe.MatchString(trimmed)
+}
 
 // DeckConfig is the canonical schema for deck.yaml (with backwards-compatible single-board groups).
 type DeckConfig struct {
@@ -18,6 +37,9 @@ type DeckConfig struct {
 	Discovery    DiscoveryConfig       `yaml:"discovery,omitempty" json:"discovery"`
 	Integrations IntegrationsConfig    `yaml:"integrations,omitempty" json:"integrations,omitempty"`
 	PinnedLinks  []PinnedLinkConfig    `yaml:"pinned_links,omitempty" json:"pinned_links,omitempty"`
+	Kiosk        bool                  `yaml:"kiosk,omitempty" json:"kiosk,omitempty"`
+	KioskToken   string                `yaml:"kiosk_token,omitempty" json:"-"`
+	Access       BoardAccess           `yaml:"access,omitempty" json:"access,omitempty"`
 	Cols         int                   `yaml:"cols,omitempty" json:"cols,omitempty"`
 	MaxWidth     string                `yaml:"max_width,omitempty" json:"max_width,omitempty"`
 	RowHeightPx  int                   `yaml:"row_height_px,omitempty" json:"row_height_px,omitempty"`
@@ -50,29 +72,29 @@ type PinnedLinkConfig struct {
 
 // ThemeConfig controls built-in presets, color mode, and CSS token overrides.
 type ThemeConfig struct {
-	Preset    string            `yaml:"preset,omitempty" json:"preset"`         // calm | dense | backdrop
-	Mode      string            `yaml:"mode,omitempty" json:"mode"`             // dark | light | system
-	Pack      string            `yaml:"pack,omitempty" json:"pack,omitempty"`   // built-in theme gallery pack
-	Accent    string            `yaml:"accent,omitempty" json:"accent,omitempty"`
-	Radius    string            `yaml:"radius,omitempty" json:"radius,omitempty"`
-	Backdrop  string            `yaml:"backdrop,omitempty" json:"backdrop,omitempty"`
-	LowPower  bool              `yaml:"low_power,omitempty" json:"low_power,omitempty"`
-	MaxWidth  string            `yaml:"max_width,omitempty" json:"max_width,omitempty"` // 1280px | 1440px | full
-	Tokens    map[string]string `yaml:"tokens,omitempty" json:"tokens,omitempty"`
+	Preset   string            `yaml:"preset,omitempty" json:"preset"`       // calm | dense | backdrop
+	Mode     string            `yaml:"mode,omitempty" json:"mode"`           // dark | light | system
+	Pack     string            `yaml:"pack,omitempty" json:"pack,omitempty"` // built-in theme gallery pack
+	Accent   string            `yaml:"accent,omitempty" json:"accent,omitempty"`
+	Radius   string            `yaml:"radius,omitempty" json:"radius,omitempty"`
+	Backdrop string            `yaml:"backdrop,omitempty" json:"backdrop,omitempty"`
+	LowPower bool              `yaml:"low_power,omitempty" json:"low_power,omitempty"`
+	MaxWidth string            `yaml:"max_width,omitempty" json:"max_width,omitempty"` // 1280px | 1440px | full
+	Tokens   map[string]string `yaml:"tokens,omitempty" json:"tokens,omitempty"`
 }
 
 // AuthConfig configures exposure, forward-auth, OIDC, and opt-in local SQLite accounts.
 type AuthConfig struct {
-	Mode                    string           `yaml:"mode,omitempty" json:"mode"` // none | edit-only | required
-	RequireForView          bool             `yaml:"require_for_view,omitempty" json:"require_for_view"`
-	TrustedProxies          []string         `yaml:"trusted_proxies,omitempty" json:"trusted_proxies,omitempty"`
-	ForwardAuthUserHeader   string           `yaml:"forward_auth_user_header,omitempty" json:"forward_auth_user_header,omitempty"`
-	ForwardAuthGroupsHeader string           `yaml:"forward_auth_groups_header,omitempty" json:"forward_auth_groups_header,omitempty"`
-	LocalUsersEnabled       bool             `yaml:"local_users_enabled,omitempty" json:"local_users_enabled,omitempty"`
-	PasskeysEnabled         bool             `yaml:"passkeys_enabled,omitempty" json:"passkeys_enabled,omitempty"`
-	AuditMode               string           `yaml:"audit_mode,omitempty" json:"audit_mode,omitempty"` // jsonl | sqlite | off
+	Mode                    string              `yaml:"mode,omitempty" json:"mode"` // none | edit-only | required
+	RequireForView          bool                `yaml:"require_for_view,omitempty" json:"require_for_view"`
+	TrustedProxies          []string            `yaml:"trusted_proxies,omitempty" json:"trusted_proxies,omitempty"`
+	ForwardAuthUserHeader   string              `yaml:"forward_auth_user_header,omitempty" json:"forward_auth_user_header,omitempty"`
+	ForwardAuthGroupsHeader string              `yaml:"forward_auth_groups_header,omitempty" json:"forward_auth_groups_header,omitempty"`
+	LocalUsersEnabled       bool                `yaml:"local_users_enabled,omitempty" json:"local_users_enabled,omitempty"`
+	PasskeysEnabled         bool                `yaml:"passkeys_enabled,omitempty" json:"passkeys_enabled,omitempty"`
+	AuditMode               string              `yaml:"audit_mode,omitempty" json:"audit_mode,omitempty"` // jsonl | sqlite | off
 	Groups                  map[string][]string `yaml:"groups,omitempty" json:"groups,omitempty"`
-	OIDC                    *OIDCConfig      `yaml:"oidc,omitempty" json:"oidc,omitempty"`
+	OIDC                    *OIDCConfig         `yaml:"oidc,omitempty" json:"oidc,omitempty"`
 }
 
 // OIDCConfig configures OIDC PKCE login with zero-DB JIT group mapping.
@@ -92,23 +114,39 @@ type OIDCConfig struct {
 	HideLocal     bool     `yaml:"hide_local,omitempty" json:"hide_local,omitempty"`
 }
 
-// DiscoveryConfig configures read-only Docker/Podman and Moorage integrations.
+// DiscoveryConfig configures read-only Docker/Podman, Kubernetes, and Moorage integrations.
 type DiscoveryConfig struct {
-	Docker  []DockerSourceConfig `yaml:"docker,omitempty" json:"docker,omitempty"`
-	Moorage *MoorageSourceConfig `yaml:"moorage,omitempty" json:"moorage,omitempty"`
+	Docker     []DockerSourceConfig     `yaml:"docker,omitempty" json:"docker,omitempty"`
+	Kubernetes []KubernetesSourceConfig `yaml:"kubernetes,omitempty" json:"kubernetes,omitempty"`
+	Moorage    *MoorageSourceConfig     `yaml:"moorage,omitempty" json:"moorage,omitempty"`
+}
+
+// KubernetesSourceConfig configures read-only Ingress, Traefik IngressRoute, and Gateway HTTPRoute discovery.
+type KubernetesSourceConfig struct {
+	Name           string   `yaml:"name,omitempty" json:"name"`
+	Kubeconfig     string   `yaml:"kubeconfig,omitempty" json:"kubeconfig,omitempty"`
+	APIServer      string   `yaml:"api_server,omitempty" json:"api_server,omitempty"`
+	Token          string   `yaml:"token,omitempty" json:"-"`
+	CABundle       string   `yaml:"ca_bundle,omitempty" json:"ca_bundle,omitempty"`
+	Namespaces     []string `yaml:"namespaces,omitempty" json:"namespaces,omitempty"`
+	InsecureTLS    bool     `yaml:"insecure_tls,omitempty" json:"insecure_tls,omitempty"`
+	IncludeIngress *bool    `yaml:"include_ingress,omitempty" json:"include_ingress,omitempty"`
+	IncludeTraefik *bool    `yaml:"include_traefik,omitempty" json:"include_traefik,omitempty"`
+	IncludeGateway *bool    `yaml:"include_gateway,omitempty" json:"include_gateway,omitempty"`
 }
 
 // DockerSourceConfig describes a read-only Docker/Podman socket or proxy target.
 type DockerSourceConfig struct {
-	Name          string   `yaml:"name,omitempty" json:"name"`
-	Socket        string   `yaml:"socket,omitempty" json:"socket,omitempty"`
-	Host          string   `yaml:"host,omitempty" json:"host,omitempty"`
-	TLSCA         string   `yaml:"tls_ca,omitempty" json:"tls_ca,omitempty"`
-	TLSCert       string   `yaml:"tls_cert,omitempty" json:"tls_cert,omitempty"`
-	TLSKey        string   `yaml:"tls_key,omitempty" json:"tls_key,omitempty"`
-	ShowStopped   bool     `yaml:"show_stopped,omitempty" json:"show_stopped,omitempty"`
-	IncludeStats  bool     `yaml:"include_stats,omitempty" json:"include_stats,omitempty"`
-	Namespaces    []string `yaml:"namespaces,omitempty" json:"namespaces,omitempty"` // deck, homepage, glance, traefik
+	Name              string   `yaml:"name,omitempty" json:"name"`
+	Socket            string   `yaml:"socket,omitempty" json:"socket,omitempty"`
+	Host              string   `yaml:"host,omitempty" json:"host,omitempty"`
+	TLSCA             string   `yaml:"tls_ca,omitempty" json:"tls_ca,omitempty"`
+	TLSCert           string   `yaml:"tls_cert,omitempty" json:"tls_cert,omitempty"`
+	TLSKey            string   `yaml:"tls_key,omitempty" json:"tls_key,omitempty"`
+	ShowStopped       bool     `yaml:"show_stopped,omitempty" json:"show_stopped,omitempty"`
+	IncludeStats      bool     `yaml:"include_stats,omitempty" json:"include_stats,omitempty"`
+	AllowWidgetLabels bool     `yaml:"allow_widget_labels,omitempty" json:"allow_widget_labels,omitempty"`
+	Namespaces        []string `yaml:"namespaces,omitempty" json:"namespaces,omitempty"` // deck, homepage, glance, traefik
 }
 
 // MoorageSourceConfig configures Moorage HTTP or read-only Unix socket summary polling.
@@ -120,18 +158,18 @@ type MoorageSourceConfig struct {
 
 // BoardSpec defines one named board when multi-board mode is active.
 type BoardSpec struct {
-	Slug        string         `yaml:"-" json:"slug"`
-	Title       string         `yaml:"title,omitempty" json:"title"`
-	Kiosk       bool           `yaml:"kiosk,omitempty" json:"kiosk,omitempty"`
-	KioskToken  string         `yaml:"kiosk_token,omitempty" json:"-"`
-	Cols        int            `yaml:"cols,omitempty" json:"cols,omitempty"`
-	MaxWidth    string         `yaml:"max_width,omitempty" json:"max_width,omitempty"`
-	RowHeightPx int            `yaml:"row_height_px,omitempty" json:"row_height_px,omitempty"`
-	Rows        int            `yaml:"rows,omitempty" json:"rows,omitempty"`
-	Access      BoardAccess    `yaml:"access,omitempty" json:"access"`
-	Items       []ItemConfig   `yaml:"items,omitempty" json:"items,omitempty"`
-	Groups      []GroupConfig  `yaml:"groups,omitempty" json:"groups"`
-	SourceFile  string         `yaml:"-" json:"source_file,omitempty"`
+	Slug        string        `yaml:"-" json:"slug"`
+	Title       string        `yaml:"title,omitempty" json:"title"`
+	Kiosk       bool          `yaml:"kiosk,omitempty" json:"kiosk,omitempty"`
+	KioskToken  string        `yaml:"kiosk_token,omitempty" json:"-"`
+	Cols        int           `yaml:"cols,omitempty" json:"cols,omitempty"`
+	MaxWidth    string        `yaml:"max_width,omitempty" json:"max_width,omitempty"`
+	RowHeightPx int           `yaml:"row_height_px,omitempty" json:"row_height_px,omitempty"`
+	Rows        int           `yaml:"rows,omitempty" json:"rows,omitempty"`
+	Access      BoardAccess   `yaml:"access,omitempty" json:"access"`
+	Items       []ItemConfig  `yaml:"items,omitempty" json:"items,omitempty"`
+	Groups      []GroupConfig `yaml:"groups,omitempty" json:"groups"`
+	SourceFile  string        `yaml:"-" json:"source_file,omitempty"`
 }
 
 // BoardAccess controls per-board view and edit permissions.
@@ -194,6 +232,7 @@ type WidgetConfig struct {
 	Token        string            `yaml:"token,omitempty" json:"-"`
 	Headers      map[string]string `yaml:"headers,omitempty" json:"-"`
 	Method       string            `yaml:"method,omitempty" json:"method,omitempty"`
+	Body         string            `yaml:"body,omitempty" json:"body,omitempty"`
 	Refresh      string            `yaml:"refresh,omitempty" json:"refresh,omitempty"`
 	Cadence      string            `yaml:"cadence,omitempty" json:"cadence,omitempty"` // daily | hourly | <duration>
 	Source       string            `yaml:"source,omitempty" json:"source,omitempty"`
@@ -210,22 +249,37 @@ type WidgetConfig struct {
 
 // WidgetFieldSpec maps a JSON/Prometheus field extraction rule in generic widgets.
 type WidgetFieldSpec struct {
-	Label string `yaml:"label" json:"label"`
-	Path  string `yaml:"path" json:"path"`
-	Unit  string `yaml:"unit,omitempty" json:"unit,omitempty"`
+	Label  string `yaml:"label" json:"label"`
+	Path   string `yaml:"path" json:"path"`
+	Unit   string `yaml:"unit,omitempty" json:"unit,omitempty"`
+	Format string `yaml:"format,omitempty" json:"format,omitempty"` // bytes | percent | number
 }
 
 // EffectiveBoards returns ordered boards, synthesizing "main" for single-board deck.yaml configs.
 func (c *DeckConfig) EffectiveBoards() []*BoardSpec {
 	if len(c.Boards) == 0 {
+		viewRules := c.Access.View
+		if len(viewRules) == 0 {
+			viewRules = c.defaultViewRule()
+		}
+		editRules := c.Access.Edit
+		if len(editRules) == 0 {
+			editRules = []string{"role:admin", "role:editor"}
+			// Editors can always view what they can edit, so "Admins only" must not grant them edit.
+			if len(viewRules) == 1 && viewRules[0] == "role:admin" {
+				editRules = []string{"role:admin"}
+			}
+		}
 		return []*BoardSpec{{
 			Slug:        "main",
 			Title:       fallbackStr(c.Title, "Deck"),
+			Kiosk:       c.Kiosk,
+			KioskToken:  c.KioskToken,
 			Cols:        c.Cols,
 			MaxWidth:    c.MaxWidth,
 			RowHeightPx: c.RowHeightPx,
 			Rows:        c.Rows,
-			Access:      BoardAccess{View: c.defaultViewRule(), Edit: []string{"role:admin", "role:editor"}},
+			Access:      BoardAccess{View: viewRules, Edit: editRules},
 			Items:       c.Items,
 			Groups:      c.Groups,
 			SourceFile:  "deck.yaml",
@@ -280,6 +334,23 @@ func (c *DeckConfig) Validate() error {
 	default:
 		return fmt.Errorf("invalid theme.mode %q (want dark, light, or system)", c.Theme.Mode)
 	}
+	if c.Theme.Accent != "" && !isSafeThemeValue(c.Theme.Accent) {
+		return fmt.Errorf("invalid theme.accent %q", c.Theme.Accent)
+	}
+	if c.Theme.Radius != "" && !isSafeThemeValue(c.Theme.Radius) {
+		return fmt.Errorf("invalid theme.radius %q", c.Theme.Radius)
+	}
+	if c.Theme.MaxWidth != "" && !isSafeThemeValue(c.Theme.MaxWidth) {
+		return fmt.Errorf("invalid theme.max_width %q", c.Theme.MaxWidth)
+	}
+	for k, v := range c.Theme.Tokens {
+		if !validThemeKeyRe.MatchString(k) {
+			return fmt.Errorf("invalid theme token key %q (must match ^--[a-z0-9-]{1,48}$)", k)
+		}
+		if !isSafeThemeValue(v) {
+			return fmt.Errorf("invalid theme token value for %q", k)
+		}
+	}
 	switch c.Auth.Mode {
 	case "", "none", "edit-only", "required":
 	default:
@@ -316,7 +387,42 @@ func (c *DeckConfig) Validate() error {
 	if c.DefaultBoard != "" && len(c.Boards) > 0 && c.Boards[c.DefaultBoard] == nil {
 		return fmt.Errorf("default_board %q does not exist in boards", c.DefaultBoard)
 	}
+	for _, pl := range c.PinnedLinks {
+		if !IsSafeHref(pl.Href) {
+			return fmt.Errorf("pinned link %q has unsafe href scheme", pl.Title)
+		}
+	}
 	return nil
+}
+
+// IsSafeHref permits empty URLs, relative paths/fragments, http(s), and mailto; blocks javascript:/data:/vbscript:.
+func IsSafeHref(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return true
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "./") {
+		return true
+	}
+	normalized := hrefVarRe.ReplaceAllString(trimmed, "placeholder")
+	u, err := url.Parse(normalized)
+	if err != nil {
+		return false
+	}
+	if u.Scheme == "" {
+		return !strings.Contains(normalized, ":")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "mailto":
+		return true
+	default:
+		return false
+	}
 }
 
 func validateBoardDimensions(cols, rowHeightPx, rows int) error {
@@ -335,6 +441,9 @@ func validateBoardDimensions(cols, rowHeightPx, rows int) error {
 func validateItems(items []ItemConfig) error {
 	for j := range items {
 		it := &items[j]
+		if !IsSafeHref(it.Href) {
+			return fmt.Errorf("item %q has unsafe href scheme", it.Name)
+		}
 		if it.W < 0 || it.W > 24 {
 			return fmt.Errorf("item %q width w=%d must be 0..24", it.Name, it.W)
 		}

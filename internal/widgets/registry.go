@@ -6,9 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,9 +46,9 @@ var builtinSpecs = map[string]DeclarativeSpec{
 		AuthScheme:       "query-auth",
 		DefaultTTL:       30 * time.Second,
 		Fields: []config.WidgetFieldSpec{
-			{Label: "Queries", Path: "dns_queries_today|queries.total"},
-			{Label: "Blocked", Path: "ads_blocked_today|queries.blocked"},
-			{Label: "Percent", Path: "ads_percentage_today|queries.percent_blocked", Unit: "%"},
+			{Label: "Queries", Path: "dns_queries_today||queries.total"},
+			{Label: "Blocked", Path: "ads_blocked_today||queries.blocked"},
+			{Label: "Percent", Path: "ads_percentage_today||queries.percent_blocked", Unit: "%"},
 		},
 	},
 	"adguard": {
@@ -147,10 +152,19 @@ func (s *Service) Meme() *MemeService {
 	return s.memes
 }
 
+// Cache returns the widget proxy LRU/SWR cache.
+func (s *Service) Cache() *EngineCache {
+	return s.cache
+}
+
 // EvaluateWidget runs a widget strictly from its server-side config (never trusting client URLs).
 func (s *Service) EvaluateWidget(ctx context.Context, cfg *config.DeckConfig, secrets *config.Secrets, board *config.BoardSpec, item *config.ItemConfig, force bool) CacheResult {
 	if item == nil || item.Widget == nil {
 		return CacheResult{Error: "item has no widget"}
+	}
+	if item.Discovered {
+		// Discovered container labels are untrusted: never resolve ${secret:...} or ${ENV} values.
+		secrets = &config.Secrets{NoSecrets: true, NoEnv: true}
 	}
 	w := item.Widget
 	ttl := parseDurationOr(w.Refresh, 30*time.Second)
@@ -191,6 +205,36 @@ func (s *Service) EvaluateWidget(ctx context.Context, cfg *config.DeckConfig, se
 		return s.evalTailscale(ctx, board.Slug, item.ID, w, secrets, force)
 	case "speedtest-tracker":
 		return s.evalSpeedtestTracker(ctx, board.Slug, item.ID, w, secrets, force)
+	case "immich":
+		return s.evalImmich(ctx, board.Slug, item.ID, w, secrets, force)
+	case "paperless":
+		return s.evalPaperless(ctx, board.Slug, item.ID, w, secrets, force)
+	case "nextcloud":
+		return s.evalNextcloud(ctx, board.Slug, item.ID, w, secrets, force)
+	case "gitea", "forgejo":
+		return s.evalGitea(ctx, board.Slug, item.ID, w, secrets, force)
+	case "traefik":
+		return s.evalTraefik(ctx, board.Slug, item.ID, w, secrets, force)
+	case "npm", "nginx-proxy-manager":
+		return s.evalNPM(ctx, board.Slug, item.ID, w, secrets, force)
+	case "unifi":
+		return s.evalUniFi(ctx, board.Slug, item.ID, w, secrets, force)
+	case "opnsense":
+		return s.evalOPNsense(ctx, board.Slug, item.ID, w, secrets, force)
+	case "wg-easy":
+		return s.evalWGEasy(ctx, board.Slug, item.ID, w, secrets, force)
+	case "prowlarr":
+		return s.evalProwlarr(ctx, board.Slug, item.ID, w, secrets, force)
+	case "bazarr":
+		return s.evalBazarr(ctx, board.Slug, item.ID, w, secrets, force)
+	case "overseerr", "jellyseerr":
+		return s.evalOverseerr(ctx, board.Slug, item.ID, w, secrets, force)
+	case "tautulli":
+		return s.evalTautulli(ctx, board.Slug, item.ID, w, secrets, force)
+	case "qbittorrent":
+		return s.evalQBittorrent(ctx, board.Slug, item.ID, w, secrets, force)
+	case "sabnzbd":
+		return s.evalSABnzbd(ctx, board.Slug, item.ID, w, secrets, force)
 	case "tabs":
 		return s.EvaluateWidgetTab(ctx, cfg, secrets, board, item, 0, force)
 	case "home-assistant":
@@ -314,11 +358,29 @@ func (s *Service) evalDeclarative(ctx context.Context, boardSlug, itemID string,
 			}
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		method := http.MethodGet
+		if m := strings.ToUpper(strings.TrimSpace(w.Method)); m != "" {
+			if m != http.MethodGet && m != http.MethodPost {
+				return nil, fmt.Errorf("unsupported widget HTTP method %q (only GET and POST are allowed)", m)
+			}
+			method = m
+		}
+		var reqBody io.Reader
+		if method == http.MethodPost && strings.TrimSpace(w.Body) != "" {
+			interpBody, missingBody := config.InterpolateString(w.Body, secrets, nil)
+			if len(missingBody) > 0 {
+				return nil, fmt.Errorf("missing secret/env: %s", strings.Join(missingBody, ", "))
+			}
+			reqBody = strings.NewReader(interpBody)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, targetURL, reqBody)
 		if err != nil {
 			return nil, err
 		}
 		req.Header.Set("Accept", "application/json")
+		if reqBody != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
 		if err := applyWidgetAuth(req, spec.AuthScheme, w, secrets); err != nil {
 			return nil, err
 		}
@@ -361,9 +423,15 @@ func (s *Service) runPing(ctx context.Context, rawURL string) (any, error) {
 		return nil, err
 	}
 	resp, err := s.cache.client.Do(req)
-	if err != nil {
-		// Retry once with GET in case upstream rejects HEAD.
-		reqGet, _ := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		// Retry once with GET in case upstream rejects HEAD or returns 405/501.
+		reqGet, gErr := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+		if gErr != nil {
+			return map[string]any{"up": false, "latency_ms": 0, "status": 0}, nil
+		}
 		resp, err = s.cache.client.Do(reqGet)
 		if err != nil {
 			return map[string]any{"up": false, "latency_ms": 0, "status": 0}, nil
@@ -382,21 +450,61 @@ func (s *Service) fetchMoorageWidget(ctx context.Context, cfg *config.DeckConfig
 	sock := w.Socket
 	rawURL := w.URL
 	tok := w.Token
+	hasWidgetURL := strings.TrimSpace(w.URL) != ""
+	hasWidgetSock := strings.TrimSpace(w.Socket) != ""
+	hasWidgetTok := strings.TrimSpace(w.Token) != ""
+
+	var resolvedGlobalURL string
 	if cfg != nil && cfg.Discovery.Moorage != nil {
-		if sock == "" {
+		resolvedGlobalURL, _ = config.InterpolateString(cfg.Discovery.Moorage.URL, secrets, nil)
+		if !hasWidgetSock && !hasWidgetURL && sock == "" {
 			sock = cfg.Discovery.Moorage.SocketPath
 		}
-		if rawURL == "" {
+		if !hasWidgetURL && !hasWidgetSock {
 			rawURL = cfg.Discovery.Moorage.URL
 		}
-		if tok == "" {
-			tok = cfg.Discovery.Moorage.Token
+	}
+	if !hasWidgetSock && !hasWidgetURL && sock == "" && rawURL == "" {
+		if envSock := strings.TrimSpace(os.Getenv("MOORAGE_WIDGET_SOCKET")); envSock != "" {
+			sock = envSock
 		}
 	}
 	sock, _ = config.InterpolateString(sock, secrets, nil)
-	rawURL, _ = config.InterpolateString(rawURL, secrets, nil)
+	resolvedURL, _ := config.InterpolateString(rawURL, secrets, nil)
+
+	if !hasWidgetTok && cfg != nil && cfg.Discovery.Moorage != nil {
+		if !hasWidgetURL {
+			tok = cfg.Discovery.Moorage.Token
+		} else if resolvedGlobalURL != "" && sameOrigin(resolvedURL, resolvedGlobalURL) {
+			tok = cfg.Discovery.Moorage.Token
+		}
+	}
 	tok, _ = config.InterpolateString(tok, secrets, nil)
-	return discovery.FetchMoorageSummary(ctx, sock, rawURL, tok)
+	return discovery.FetchMoorageSummary(ctx, sock, resolvedURL, tok)
+}
+
+func sameOrigin(rawA, rawB string) bool {
+	ua, errA := url.Parse(strings.TrimSpace(rawA))
+	ub, errB := url.Parse(strings.TrimSpace(rawB))
+	if errA != nil || errB != nil || ua.Host == "" || ub.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(ua.Scheme, ub.Scheme) {
+		return false
+	}
+	normHost := func(u *url.URL) string {
+		h := strings.ToLower(u.Hostname())
+		p := u.Port()
+		if p == "" {
+			if strings.EqualFold(u.Scheme, "https") {
+				p = "443"
+			} else if strings.EqualFold(u.Scheme, "http") {
+				p = "80"
+			}
+		}
+		return h + ":" + p
+	}
+	return normHost(ua) == normHost(ub)
 }
 
 func applyWidgetAuth(req *http.Request, scheme string, w *config.WidgetConfig, secrets *config.Secrets) error {
@@ -439,16 +547,38 @@ func extractGJSONMetrics(body []byte, fields []config.WidgetFieldSpec) []MetricI
 	out := make([]MetricItem, 0, len(fields))
 	for _, f := range fields {
 		val := "-"
-		for _, alt := range strings.Split(f.Path, "|") {
-			res := gjson.GetBytes(body, strings.TrimSpace(alt))
+		// Use "||" for fallback alternative paths so single "|" remains intact for native GJSON pipes (e.g. items.#(status=="up")#|#).
+		for _, alt := range strings.Split(f.Path, "||") {
+			p := strings.TrimSpace(alt)
+			if p == "" {
+				continue
+			}
+			res := gjson.GetBytes(body, p)
 			if res.Exists() {
-				val = res.String()
+				val = formatMetricValue(res, f.Format)
 				break
 			}
 		}
 		out = append(out, MetricItem{Label: f.Label, Value: val, Unit: f.Unit})
 	}
 	return out
+}
+
+func formatMetricValue(res gjson.Result, format string) string {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "bytes":
+		return formatBytesHuman(res.Float())
+	case "percent":
+		return fmt.Sprintf("%.1f", res.Float())
+	case "number":
+		f := res.Float()
+		if f == float64(int64(f)) {
+			return strconv.FormatInt(int64(f), 10)
+		}
+		return fmt.Sprintf("%.2f", f)
+	default:
+		return res.String()
+	}
 }
 
 func joinSafeURL(baseRaw, epPath string) (string, error) {
@@ -476,16 +606,33 @@ func joinSafeURL(baseRaw, epPath string) (string, error) {
 	return u.String(), nil
 }
 
+var hostPortErrorRe = regexp.MustCompile(`(?i)\b(?:https?://)?(?:\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-f:]+\]|[a-z0-9.-]+\.(?:local|lan|internal|home|arpa|svc|cluster)|localhost)(?::\d{1,5})?\b`)
+
 func sanitizeProxyError(err error) error {
 	if err == nil {
 		return nil
 	}
-	// Strip potential query credentials from net/url error strings.
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		return fmt.Errorf("%s failed: %v", ue.Op, ue.Err)
+		err = ue.Err
 	}
-	return err
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errors.New("upstream request timed out")
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return errors.New("upstream request timed out")
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return fmt.Errorf("upstream %s failed", opErr.Op)
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return errors.New("upstream hostname lookup failed")
+	}
+	msg := hostPortErrorRe.ReplaceAllString(err.Error(), "<upstream>")
+	return errors.New(msg)
 }
 
 func parseDurationOr(s string, d time.Duration) time.Duration {

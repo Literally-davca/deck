@@ -5,17 +5,23 @@
   import { css as cssLang } from "@codemirror/lang-css";
   import {
     api,
+    getCSRFCookie,
     type CustomIconInfo,
     type HASettingsPayload,
     type OIDCSettingsPayload,
     type ThemeConfig,
   } from "../lib/api";
   import { THEME_PACKS } from "../lib/themes";
+  import { registerPasskey, type PasskeyInfo } from "../lib/webauthn";
 
   interface Props {
     revision: string;
     readOnly?: boolean;
+    passkeysEnabled?: boolean;
+    localUsersEnabled?: boolean;
+    initialSection?: SectionID;
     theme: ThemeConfig;
+    onSectionChange?: (sec: SectionID) => void;
     onUpdated: () => void;
     onClose: () => void;
   }
@@ -32,23 +38,40 @@
     | "homeassistant"
     | "dockermoorage";
 
-  let { revision, readOnly = false, theme, onUpdated, onClose }: Props = $props();
+  let {
+    revision,
+    readOnly = false,
+    passkeysEnabled = false,
+    localUsersEnabled = false,
+    initialSection = "theme",
+    theme,
+    onSectionChange,
+    onUpdated,
+    onClose,
+  }: Props = $props();
 
-  let activeSection = $state<SectionID>("theme");
+  let activeSection = $state<SectionID>(untrack(() => initialSection));
   let sidebarQuery = $state("");
   let mobileMenuOpen = $state(false);
   let statusMsg = $state("");
   let errorMsg = $state("");
+  let sectionDirty = $state(false);
 
   // Shared secrets key names (names only)
   let secretKeys = $state<string[]>([]);
 
   // Appearance + Custom CSS
   const initTheme = untrack(() => theme);
+  function parsePx(raw: string | undefined, fallback: number): number {
+    const m = String(raw || "").match(/(\d+)/);
+    return m ? Number(m[1]) : fallback;
+  }
   let preset = $state(initTheme.preset || "calm");
   let mode = $state(initTheme.mode || "dark");
   let pack = $state(initTheme.pack || "compass-teal");
   let accent = $state(initTheme.accent || "#2CC5C0");
+  let radiusPx = $state(parsePx(initTheme.tokens?.["--radius-card"] || initTheme.radius, 12));
+  let gapPx = $state(parsePx(initTheme.tokens?.["--grid-gap"], 12));
   let lowPower = $state(Boolean(initTheme.low_power));
   let cssHost = $state<HTMLDivElement | null>(null);
   let cssView: EditorView | null = null;
@@ -88,6 +111,8 @@
   // Custom Icons Library
   let iconsList = $state<CustomIconInfo[]>([]);
   let iconUploading = $state(false);
+  const customIcons = $derived(iconsList.filter((i) => i.custom));
+  const cachedIcons = $derived(iconsList.filter((i) => !i.custom));
 
   // Importer
   let importSource = $state("auto");
@@ -158,10 +183,15 @@
   );
 
   function selectSection(id: SectionID) {
+    if (id !== activeSection && sectionDirty && !confirm("You have unsaved changes in this section. Switch sections and discard them?")) {
+      return;
+    }
     activeSection = id;
+    sectionDirty = false;
     mobileMenuOpen = false;
     statusMsg = "";
     errorMsg = "";
+    onSectionChange?.(id);
     if (id === "oidc") loadOIDC();
     if (id === "homeassistant") loadHA();
     if (id === "icons") loadIcons();
@@ -169,6 +199,36 @@
     if (id === "audit") loadAudit();
     if (id === "css") setTimeout(mountCSSEditor, 0);
   }
+
+  function requestCloseSettings() {
+    if (sectionDirty && !confirm("You have unsaved changes. Close Settings and discard them?")) {
+      return;
+    }
+    onClose();
+  }
+
+  function formatAuditTime(raw: string): string {
+    if (!raw) return "";
+    const d = new Date(raw);
+    return Number.isNaN(d.getTime()) ? raw : d.toLocaleString();
+  }
+
+  const discoverySampleYAML = `discovery:
+  docker:
+    - name: local
+      socket: /var/run/docker.sock
+      include_stats: true
+  kubernetes:
+    - name: homelab-k3s
+      # Leave api_server & kubeconfig empty when running in-cluster (ServiceAccount),
+      # or point to a kubeconfig / api_server + \${secret:k8s_token}.
+      namespaces: [default, media]
+  # For Moorage, mount ONLY Moorage's read-only MOORAGE_WIDGET_SOCKET (never admin moorage.sock),
+  # or use HTTP with a scoped widget token:
+  moorage:
+    socket: /run/moorage/widget.sock
+    # url: http://moorage:5080
+    # token: \${secret:moorage_widget_token}`;
 
   async function loadSecretsList() {
     try {
@@ -197,6 +257,7 @@
       oidcHasSecret = d.has_client_secret;
       oidcSecretRef = d.client_secret_ref || "";
       oidcSecretMode = d.has_client_secret ? "keep" : "new";
+      sectionDirty = false;
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : "Failed to load OIDC settings";
     }
@@ -259,6 +320,7 @@
         }),
       });
       statusMsg = "OIDC settings saved and provider cache refreshed.";
+      sectionDirty = false;
       onUpdated();
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : "Failed to save OIDC settings";
@@ -347,6 +409,7 @@
         }),
       });
       statusMsg = "Home Assistant integration saved.";
+      sectionDirty = false;
       onUpdated();
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : "Failed to save Home Assistant integration";
@@ -395,15 +458,23 @@
     statusMsg = "";
     try {
       const selectedPack = THEME_PACKS.find((p) => p.id === pack);
-      const tokens = { ...(selectedPack?.tokens || {}), "--compass": accent };
+      const btnRadius = Math.max(2, Math.round(radiusPx * 0.67));
+      const tokens = {
+        ...(selectedPack?.tokens || {}),
+        "--compass": accent,
+        "--radius-card": `${radiusPx}px`,
+        "--radius-btn": `${btnRadius}px`,
+        "--grid-gap": `${gapPx}px`,
+      };
       await api("/api/theme", {
         method: "PUT",
         body: JSON.stringify({
           revision,
-          theme: { preset, mode, pack, accent, low_power: lowPower, tokens },
+          theme: { preset, mode, pack, accent, radius: `${radiusPx}px`, low_power: lowPower, tokens },
         }),
       });
       statusMsg = "Theme settings saved.";
+      sectionDirty = false;
       onUpdated();
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : "Failed to update theme";
@@ -416,6 +487,7 @@
     if (cssView) {
       cssView.dispatch({ changes: { from: 0, to: cssView.state.doc.length, insert: txt } });
     }
+    sectionDirty = false;
   }
 
   async function saveCustomCSS() {
@@ -428,6 +500,7 @@
         body: JSON.stringify({ css: cssView.state.doc.toString() }),
       });
       statusMsg = "custom.css saved & hot-reloaded.";
+      sectionDirty = false;
       onUpdated();
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : "Failed to save custom.css";
@@ -442,6 +515,9 @@
         extensions: [
           lineNumbers(),
           cssLang(),
+          EditorView.updateListener.of((u) => {
+            if (u.docChanged) sectionDirty = true;
+          }),
           EditorView.theme({
             "&": { height: "380px", backgroundColor: "var(--well)", color: "var(--foam)", fontFamily: "var(--font-mono)", fontSize: "13px" },
           }),
@@ -481,9 +557,11 @@
   }
 
   async function downloadBackup() {
+    errorMsg = "";
     const res = await fetch("/api/admin/backup/export", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Deck-CSRF": "1" },
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-Deck-CSRF": getCSRFCookie() },
       body: JSON.stringify({ passphrase: backupPassphrase }),
     });
     if (!res.ok) {
@@ -516,21 +594,76 @@
 
   async function loadUsers() {
     users = (await api("/api/admin/users")) || [];
+    if (passkeysEnabled) {
+      try {
+        passkeys = (await api<PasskeyInfo[]>("/api/auth/passkey")) || [];
+      } catch {
+        passkeys = [];
+      }
+    }
+  }
+
+  let passkeys = $state<PasskeyInfo[]>([]);
+  let newPasskeyName = $state("");
+  let passkeyBusy = $state(false);
+
+  async function addPasskey(ev: Event) {
+    ev.preventDefault();
+    passkeyBusy = true;
+    errorMsg = "";
+    try {
+      await registerPasskey(newPasskeyName);
+      newPasskeyName = "";
+      statusMsg = "Passkey registered on this account.";
+      passkeys = (await api<PasskeyInfo[]>("/api/auth/passkey")) || [];
+    } catch (e) {
+      errorMsg = e instanceof Error ? e.message : "Failed to register passkey";
+    } finally {
+      passkeyBusy = false;
+    }
+  }
+
+  async function deletePasskey(id: string) {
+    await api(`/api/auth/passkey/${encodeURIComponent(id)}`, { method: "DELETE" });
+    statusMsg = "Passkey removed.";
+    passkeys = passkeys.filter((p) => p.id !== id);
   }
 
   async function createUser(ev: Event) {
     ev.preventDefault();
-    await api("/api/admin/users", {
-      method: "POST",
-      body: JSON.stringify({ username: newUsername, role: newUserRole, password: newUserPass }),
-    });
-    newUsername = "";
-    newUserPass = "";
-    statusMsg = "User saved.";
-    await loadUsers();
+    errorMsg = "";
+    statusMsg = "";
+    try {
+      await api("/api/admin/users", {
+        method: "POST",
+        body: JSON.stringify({ username: newUsername, role: newUserRole, password: newUserPass }),
+      });
+      newUsername = "";
+      newUserPass = "";
+      statusMsg = "User created.";
+      await loadUsers();
+    } catch (e) {
+      errorMsg = e instanceof Error ? e.message : "Failed to create user";
+    }
+  }
+
+  async function deleteUser(username: string) {
+    if (!confirm(`Delete local user "${username}"?`)) return;
+    errorMsg = "";
+    statusMsg = "";
+    try {
+      await api(`/api/admin/users/${encodeURIComponent(username)}`, { method: "DELETE" });
+      statusMsg = `User ${username} deleted.`;
+      await loadUsers();
+    } catch (e) {
+      errorMsg = e instanceof Error ? e.message : "Failed to delete user";
+    }
   }
 
   async function rotateSessions() {
+    if (!confirm("Rotate the session signing key? This immediately logs out all signed-in users across all devices.")) {
+      return;
+    }
     await api("/api/admin/sessions/rotate", { method: "POST" });
     statusMsg = "All active sessions rotated.";
   }
@@ -541,15 +674,36 @@
 
   onMount(() => {
     loadSecretsList();
+    if (activeSection === "oidc") loadOIDC();
+    if (activeSection === "homeassistant") loadHA();
+    if (activeSection === "icons") loadIcons();
+    if (activeSection === "users") loadUsers();
+    if (activeSection === "audit") loadAudit();
+    if (activeSection === "css") setTimeout(mountCSSEditor, 0);
     return () => cssView?.destroy();
+  });
+
+  $effect(() => {
+    if (initialSection && initialSection !== activeSection) {
+      activeSection = initialSection;
+      if (initialSection === "oidc") loadOIDC();
+      if (initialSection === "homeassistant") loadHA();
+      if (initialSection === "icons") loadIcons();
+      if (initialSection === "users") loadUsers();
+      if (initialSection === "audit") loadAudit();
+      if (initialSection === "css") setTimeout(mountCSSEditor, 0);
+    }
   });
 </script>
 
 <div class="settings-page" role="dialog" aria-modal="true" aria-label="Deck Settings">
   <header class="sp-topbar">
     <div style="display:flex;align-items:center;gap:12px;">
-      <button type="button" class="btn btn-secondary" onclick={onClose}>← Back to dashboard</button>
+      <button type="button" class="btn btn-secondary" onclick={requestCloseSettings}>← Back to dashboard</button>
       <strong>Deck Settings</strong>
+      {#if sectionDirty}
+        <span class="ro-pill" style="background:rgba(227,160,8,0.16);color:var(--warn, #e3a008);">Unsaved changes</span>
+      {/if}
       <button type="button" class="btn btn-ghost mobile-nav-btn" onclick={() => (mobileMenuOpen = !mobileMenuOpen)}>Menu ▾</button>
     </div>
     {#if readOnly}
@@ -579,7 +733,11 @@
       </nav>
     </aside>
 
-    <main class="sp-content">
+    <main
+      class="sp-content"
+      oninput={() => { if (["theme", "oidc", "homeassistant"].includes(activeSection)) sectionDirty = true; }}
+      onchange={() => { if (["theme", "oidc", "homeassistant"].includes(activeSection)) sectionDirty = true; }}
+    >
       <div class="sp-inner">
         {#if statusMsg}<div class="ok-box">{statusMsg}</div>{/if}
         {#if errorMsg}<div class="err-box">{errorMsg}</div>{/if}
@@ -617,7 +775,7 @@
             <p class="hint">Select a palette pack, then fine-tune your accent hex below.</p>
             <div class="pack-grid">
               {#each THEME_PACKS as tp}
-                <button type="button" class="card pack-btn" class:selected={pack === tp.id} onclick={() => { pack = tp.id; accent = tp.accent; mode = tp.mode; }}>
+                <button type="button" class="card pack-btn" class:selected={pack === tp.id} onclick={() => { pack = tp.id; accent = tp.accent; mode = tp.mode; sectionDirty = true; }}>
                   <span class="swatch" style={`background:${tp.accent}`}></span>
                   <div style="text-align:left;">
                     <strong>{tp.name}</strong>
@@ -627,8 +785,46 @@
               {/each}
             </div>
             <div class="row-2" style="margin-top:8px;">
-              <label class="f"><span>Accent Hex</span><input class="input mono" bind:value={accent} /></label>
+              <label class="f">
+                <span>Accent Color</span>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <input
+                    type="color"
+                    value={/^#[0-9a-f]{6}$/i.test(accent) ? accent : "#2CC5C0"}
+                    oninput={(e) => { accent = (e.currentTarget as HTMLInputElement).value; sectionDirty = true; }}
+                    aria-label="Accent color picker"
+                    style="width:42px;height:36px;padding:2px;border-radius:6px;border:1px solid var(--rope-strong);background:transparent;cursor:pointer;"
+                  />
+                  <input class="input mono" bind:value={accent} placeholder="#2CC5C0" />
+                </div>
+              </label>
               <label class="check-line"><input type="checkbox" bind:checked={lowPower} /> Low-power UI (disable backdrop blur & flip animations)</label>
+            </div>
+            <div class="row-2" style="margin-top:8px;">
+              <label class="f">
+                <span>Card Corner Radius <span class="mono" style="color:var(--compass-text);">{radiusPx}px</span></span>
+                <input
+                  type="range"
+                  min="0"
+                  max="24"
+                  step="1"
+                  bind:value={radiusPx}
+                  oninput={() => { sectionDirty = true; }}
+                  aria-label="Card corner radius"
+                />
+              </label>
+              <label class="f">
+                <span>Grid Tile Spacing <span class="mono" style="color:var(--compass-text);">{gapPx}px</span></span>
+                <input
+                  type="range"
+                  min="4"
+                  max="24"
+                  step="1"
+                  bind:value={gapPx}
+                  oninput={() => { sectionDirty = true; }}
+                  aria-label="Grid tile spacing"
+                />
+              </label>
             </div>
             <div>
               <button class="btn btn-primary" disabled={readOnly} onclick={saveAppearance}>Save Theme Settings</button>
@@ -780,15 +976,28 @@
               />
               <span>{iconUploading ? "Uploading..." : "Click to choose an icon file (.svg, .png, .webp, .ico)"}</span>
             </label>
+            <h3 style="margin:8px 0 6px;font-size:14px;">Uploaded Custom Icons ({customIcons.length})</h3>
             <div class="icons-gallery">
-              {#each iconsList as ic}
+              {#each customIcons as ic}
                 <div class="card icon-tile">
                   <img src={ic.url} alt="" width="28" height="28" />
                   <span class="mono" title={ic.name}>{ic.name}</span>
                   <button type="button" class="btn btn-danger" onclick={() => deleteIcon(ic.name)} aria-label={`Delete ${ic.name}`}>×</button>
                 </div>
               {:else}
-                <p class="hint">No icons stored in /data/icons/ yet.</p>
+                <p class="hint">No custom icons uploaded yet.</p>
+              {/each}
+            </div>
+            <h3 style="margin:14px 0 6px;font-size:14px;">Cached CDN &amp; MDI Icons ({cachedIcons.length})</h3>
+            <div class="icons-gallery">
+              {#each cachedIcons as ic}
+                <div class="card icon-tile">
+                  <img src={ic.url} alt="" width="28" height="28" />
+                  <span class="mono" title={ic.name}>{ic.name}</span>
+                  <button type="button" class="btn btn-danger" onclick={() => deleteIcon(ic.name)} aria-label={`Delete ${ic.name}`}>×</button>
+                </div>
+              {:else}
+                <p class="hint">No cached CDN/MDI icons on disk yet.</p>
               {/each}
             </div>
           </section>
@@ -862,12 +1071,50 @@
                 <option value="admin">admin</option>
               </select>
               <input class="input" type="password" bind:value={newUserPass} placeholder="Password (min 8)" minlength="8" required />
-              <button class="btn btn-primary" type="submit">Add / Update User</button>
+              <button class="btn btn-primary" type="submit">Add User</button>
             </form>
             <div><button class="btn btn-secondary" onclick={rotateSessions}>Rotate Session Signing Key (Log Out All)</button></div>
             {#each users as u}
-              <div class="list-item card"><span>{u.username}</span><span class="mono">{u.role}</span></div>
+              <div class="list-item card">
+                <span>{u.username}</span>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <span class="mono">{u.role}</span>
+                  <button type="button" class="btn btn-ghost" onclick={() => deleteUser(u.username)}>Delete</button>
+                </div>
+              </div>
+            {:else}
+              {#if !localUsersEnabled}
+                <p class="hint">
+                  Local SQLite multi-user accounts are currently disabled (Zero-DB mode). To enable them, set
+                  <code class="mono">auth.local_users_enabled: true</code> in <code class="mono">deck.yaml</code>
+                  (or add a user above to initialize <code class="mono">deck.db</code>).
+                </p>
+              {:else}
+                <p class="hint">No local SQLite user accounts configured yet.</p>
+              {/if}
             {/each}
+          </section>
+
+          <section class="card sec-card" style="margin-top:12px;">
+            <h3 style="margin:0 0 6px;font-size:15px;">Your Passkeys (WebAuthn)</h3>
+            {#if !passkeysEnabled}
+              <p class="hint">Passkeys are disabled. Set <code class="mono">auth.passkeys_enabled: true</code> in <code class="mono">deck.yaml</code> to enable WebAuthn login.</p>
+            {:else}
+              <form class="row-2" onsubmit={addPasskey}>
+                <input class="input" bind:value={newPasskeyName} placeholder="Device name (e.g. YubiKey / MacBook)" />
+                <button class="btn btn-primary" type="submit" disabled={passkeyBusy}>
+                  {passkeyBusy ? "Waiting for key..." : "Register Passkey"}
+                </button>
+              </form>
+              {#each passkeys as pk}
+                <div class="list-item card">
+                  <span>{pk.name || "Passkey"} <small class="mono" style="color:var(--haze);">({pk.id.slice(0, 12)}...)</small></span>
+                  <button type="button" class="btn btn-ghost" onclick={() => deletePasskey(pk.id)}>Delete</button>
+                </div>
+              {:else}
+                <p class="hint">No passkeys registered for your current account yet.</p>
+              {/each}
+            {/if}
           </section>
 
         {:else if activeSection === "audit"}
@@ -878,7 +1125,7 @@
           <section class="card sec-card">
             {#each auditEvents as ev}
               <div class="list-item card mono" style="font-size:12px;">
-                <span>{ev.ts} · {ev.actor} · {ev.action} {ev.target}</span>
+                <span>{formatAuditTime(ev.ts)} · {ev.actor} · {ev.action} {ev.target}</span>
                 <span style="color:var(--haze);">{ev.detail}</span>
               </div>
             {:else}
@@ -889,11 +1136,22 @@
         {:else if activeSection === "dockermoorage"}
           <div class="sec-head">
             <h2>Docker Discovery & Moorage</h2>
-            <p>Mount <code class="mono">/var/run/docker.sock:ro</code> (or a read-only Moorage socket) and configure <code class="mono">discovery:</code> in <code class="mono">deck.yaml</code>.</p>
+            <p>Connect via a read-only Docker socket proxy (note: bind-mounting <code class="mono">/var/run/docker.sock:ro</code> does not enforce API read-only access) or Moorage's dedicated <code class="mono">MOORAGE_WIDGET_SOCKET</code>, then configure <code class="mono">discovery:</code> in <code class="mono">deck.yaml</code>.</p>
           </div>
           <section class="card sec-card">
             <p class="hint">Container labels supported: <code class="mono">deck.*</code>, <code class="mono">homepage.*</code>, <code class="mono">glance.*</code>, and <code class="mono">traefik.http.routers.*</code>.</p>
-            <p class="hint">For Wake-on-LAN buttons inside Docker, run Deck with <code class="mono">network_mode: host</code> or configure the subnet's directed broadcast IP per WoL tile.</p>
+            <p class="hint">Widget labels (<code class="mono">deck.widget.*</code>) require explicit opt-in (<code class="mono">allow_widget_labels: true</code>) and never read <code class="mono">secrets.yaml</code>.</p>
+            <pre class="mono preview-yaml" style="margin:6px 0;">{discoverySampleYAML}</pre>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <button
+                type="button"
+                class="btn btn-secondary"
+                onclick={() => { navigator.clipboard?.writeText(discoverySampleYAML); statusMsg = "Discovery YAML snippet copied."; }}
+              >
+                Copy deck.yaml Snippet
+              </button>
+              <span class="hint">For Wake-on-LAN buttons inside Docker, run Deck with <code class="mono">network_mode: host</code> or set directed broadcast IP per WoL tile.</span>
+            </div>
           </section>
         {/if}
       </div>

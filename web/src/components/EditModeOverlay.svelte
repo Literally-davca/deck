@@ -1,16 +1,21 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { flip } from "svelte/animate";
   import { api, type BoardPayload, type ContainerStatus, type GroupConfig, type ItemConfig } from "../lib/api";
-  import { GridTransaction, clampSpan, groupColumns } from "../lib/grid";
+  import { GridTransaction, clampSpan, groupColumns, sizeOptions } from "../lib/grid";
   import { sizeBoundsForItem } from "../lib/templates";
   import WidgetCard from "./WidgetCard.svelte";
+  import ShareDialog from "./ShareDialog.svelte";
   import WidgetStudioModal from "./WidgetStudioModal.svelte";
 
   interface Props {
     board: BoardPayload;
     containers?: Record<string, ContainerStatus>;
     lowPower?: boolean;
+    autoOpenAdd?: boolean;
+    autoEditItem?: string;
+    authMode?: string;
+    isAdmin?: boolean;
     onSaved: () => void;
     onBoardCreated?: (slug: string) => void;
     onMetaUpdated?: (meta: {
@@ -20,7 +25,8 @@
       max_width: string;
       row_height_px: number;
       kiosk: boolean;
-      view_access: string[];
+      view_access?: string[];
+      edit_access?: string[];
     }) => void;
     onCancel: () => void;
   }
@@ -29,6 +35,10 @@
     board,
     containers = {},
     lowPower = false,
+    autoOpenAdd = false,
+    autoEditItem = "",
+    authMode = "edit-only",
+    isAdmin = false,
     onSaved,
     onBoardCreated,
     onMetaUpdated,
@@ -65,9 +75,40 @@
   let boardRowHeightPx = $state<number>(untrack(() => board.row_height_px || 0));
   let activeRevision = $state<string>(untrack(() => board.revision));
 
+  // Save is offered only when something differs from what was loaded (covers inline group renames too).
+  let baseline = $state(JSON.stringify({ items: tx.items, groups: tx.groups }));
+  const dirty = $derived(JSON.stringify({ items, groups }) !== baseline);
+
+  let selectedID = $state("");
+  let shareOpen = $state(false);
+  let viewAccess = $state(untrack(() => board.view_access));
+  let editAccess = $state(untrack(() => board.edit_access));
+  let toast = $state("");
+  let toastTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function showToast(msg: string) {
+    toast = msg;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (toast = ""), 6000);
+  }
+
   let canUndo = $state(false);
   let canRedo = $state(false);
   let saving = $state(false);
+  let showStandaloneCanvas = $state(false);
+
+  onMount(() => {
+    if (autoOpenAdd) {
+      openAddStudio(groups.length > 0 ? 0 : -1);
+    } else if (autoEditItem) {
+      // same normalisation as normalizeInitial
+      const loc = findItemLoc(autoEditItem.toLowerCase().replace(/[^a-z0-9-]+/g, "-"));
+      if (loc) {
+        selectedID = (loc.g < 0 ? tx.items[loc.i] : tx.groups[loc.g].items[loc.i]).id;
+        openEditStudio(loc.g, loc.i);
+      }
+    }
+  });
   let errorMsg = $state("");
   let liveAnnouncement = $state("");
 
@@ -108,13 +149,28 @@
   let editMaxWidth = $state(untrack(() => board.max_width || ""));
   let editRowHeight = $state(untrack(() => board.row_height_px || 0));
   let editKiosk = $state(untrack(() => Boolean(board.kiosk)));
-  let editView = $state(untrack(() => board.view_access || "public"));
   let savingMeta = $state(false);
   let metaErr = $state("");
 
   const prefersReduced =
     typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
   const flipDuration = $derived(lowPower || prefersReduced ? 0 : 210);
+
+  function renameGroup(gIdx: number, name: string) {
+    if (!tx.groups[gIdx]) return;
+    tx.groups[gIdx].name = name;
+    groups = [...tx.groups];
+  }
+
+  function patchSelected(patch: Partial<ItemConfig>) {
+    if (!selected) return;
+    tx.updateItem(selected.g, selected.i, selected.g, { ...txItem(selected.g, selected.i), ...patch });
+    syncState(`Updated ${patch.name || selected.item.name}`);
+  }
+
+  function txItem(g: number, i: number): ItemConfig {
+    return g < 0 ? tx.items[i] : tx.groups[g].items[i];
+  }
 
   function syncState(announce = "") {
     items = [...tx.items];
@@ -300,6 +356,11 @@
   function onTileKeyDown(ev: KeyboardEvent, g: number, i: number) {
     const list = getListForGroup(g);
     const maxCols = g < 0 ? boardCols : groupColumns(groups[g], boardCols);
+    if (ev.key === "Enter" && !(grabbedKey && grabbedKey.g === g && grabbedKey.i === i)) {
+      ev.preventDefault();
+      selectedID = list[i]?.id || "";
+      return;
+    }
     if (ev.key === " " || ev.key === "Enter") {
       ev.preventDefault();
       if (grabbedKey && grabbedKey.g === g && grabbedKey.i === i) {
@@ -363,30 +424,44 @@
     if (studioEditLoc) {
       tx.updateItem(studioEditLoc.g, studioEditLoc.i, targetG, item);
       syncState(`Updated ${item.name}`);
+      showToast(`“${item.name}” updated. Save to make it live`);
     } else {
       tx.addItem(targetG, item);
       syncState(`Added ${item.name}`);
+      showToast(`“${item.name}” added. Save to make it live`);
     }
     lastTouchedName = item.name;
     studioOpen = false;
     studioEditLoc = null;
   }
 
+  function removeTile(g: number, i: number) {
+    const name = getListForGroup(g)[i]?.name || "Tile";
+    tx.removeItem(g, i);
+    selectedID = "";
+    syncState("Removed tile");
+    showToast(`“${name}” removed`);
+  }
+
   function handleStudioDelete() {
     if (!studioEditLoc) return;
-    tx.removeItem(studioEditLoc.g, studioEditLoc.i);
-    syncState("Removed tile");
+    removeTile(studioEditLoc.g, studioEditLoc.i);
     studioOpen = false;
     studioEditLoc = null;
   }
 
+  function undo() {
+    tx.undo();
+    toast = "";
+    syncState("Undone");
+  }
+
   function handleRemoveGroup(gIdx: number) {
     const g = groups[gIdx];
-    if (g?.items.length > 0 && !confirm(`Delete group "${g.name}" and its ${g.items.length} item(s)? (You can Undo before saving.)`)) {
-      return;
-    }
     tx.removeGroup(gIdx);
+    selectedID = "";
     syncState("Removed group");
+    showToast(`Group “${g?.name}” and ${g?.items.length ?? 0} tile(s) removed`);
   }
 
   function openBoardSettings() {
@@ -395,7 +470,6 @@
     editMaxWidth = boardMaxWidth || "1280px";
     editRowHeight = boardRowHeightPx;
     editKiosk = Boolean(board.kiosk);
-    editView = board.view_access || "public";
     metaErr = "";
     boardSettingsOpen = true;
   }
@@ -405,23 +479,17 @@
     savingMeta = true;
     metaErr = "";
     try {
-      const viewRule =
-        editView === "authenticated"
-          ? ["authenticated"]
-          : editView === "admin"
-            ? ["role:admin"]
-            : ["public"];
+      const payload: Record<string, unknown> = {
+        revision: activeRevision,
+        title: editTitle.trim(),
+        cols: editCols,
+        max_width: editMaxWidth === "1280px" ? "" : editMaxWidth,
+        row_height_px: editRowHeight,
+        kiosk: editKiosk,
+      };
       const res = await api<{ revision: string }>(`/api/boards/${encodeURIComponent(board.slug)}`, {
         method: "PUT",
-        body: JSON.stringify({
-          revision: activeRevision,
-          title: editTitle.trim(),
-          cols: editCols,
-          max_width: editMaxWidth === "1280px" ? "" : editMaxWidth,
-          row_height_px: editRowHeight,
-          kiosk: editKiosk,
-          view_access: viewRule,
-        }),
+        body: JSON.stringify(payload),
       });
       activeRevision = res.revision;
       boardCols = editCols;
@@ -436,7 +504,6 @@
         max_width: boardMaxWidth,
         row_height_px: editRowHeight,
         kiosk: editKiosk,
-        view_access: viewRule,
       });
     } catch (e) {
       metaErr = e instanceof Error ? e.message : "Failed to save board settings";
@@ -488,9 +555,19 @@
     saving = true;
     errorMsg = "";
     try {
+      const saveItems = items.filter((it) => !it.discovered);
+      const saveGroups: GroupConfig[] = [];
+      for (const g of groups) {
+        const hadDiscovered = (g.items || []).some((it) => it.discovered);
+        const kept = (g.items || []).filter((it) => !it.discovered);
+        if (kept.length === 0 && hadDiscovered) {
+          continue;
+        }
+        saveGroups.push({ ...g, items: kept });
+      }
       await api(`/api/boards/${encodeURIComponent(board.slug)}/layout`, {
         method: "PUT",
-        body: JSON.stringify({ revision: activeRevision, items, groups }),
+        body: JSON.stringify({ revision: activeRevision, items: saveItems, groups: saveGroups }),
       });
       onSaved();
     } catch (e) {
@@ -508,6 +585,18 @@
         : "var(--container-max)"
   );
   const autoRowsCSS = $derived(boardRowHeightPx > 0 ? `${boardRowHeightPx}px` : "auto");
+  const selected = $derived.by(() => {
+    if (!selectedID) return null;
+    const s = items.findIndex((it) => it.id === selectedID);
+    if (s !== -1) return { g: -1, i: s, item: items[s], cols: boardCols };
+    for (let g = 0; g < groups.length; g++) {
+      const i = groups[g].items.findIndex((it) => it.id === selectedID);
+      if (i !== -1) return { g, i, item: groups[g].items[i], cols: groupColumns(groups[g], boardCols) };
+    }
+    return null;
+  });
+  const selectedBounds = $derived(selected ? sizeBoundsForItem(selected.item, selected.cols) : null);
+
   const editStudioItem = $derived.by(() => {
     if (!studioEditLoc) return null;
     if (studioEditLoc.g < 0) return items[studioEditLoc.i] ?? null;
@@ -519,59 +608,15 @@
 
 {#snippet editTileInner(item: ItemConfig, gIdx: number, iIdx: number, colsInContainer: number)}
   {@const bounds = sizeBoundsForItem(item, colsInContainer)}
-  {@const spanW = clampSpan(item.w, 3, colsInContainer)}
-  {@const spanH = clampSpan(item.h, 1, 12)}
-  {@const isPinned = Boolean((item.x && item.x > 0) || (item.y && item.y > 0))}
-  <div class="et-bar" role="toolbar" aria-label={`Controls for ${item.name}`}>
-    <button
-      type="button"
-      class="et-grab-btn mono"
-      onkeydown={(ev) => onTileKeyDown(ev, gIdx, iIdx)}
-      title="Keyboard: Space/Enter to grab, Arrows to move, Shift+Arrows to resize"
-    >
-      {spanW}×{spanH}{isPinned ? ` @${item.x || 1},${item.y || 1}` : ""}
-    </button>
-    <div class="et-bar-actions">
-      <button
-        type="button"
-        class="et-mini-btn"
-        class:pin-active={isPinned}
-        onclick={() => { tx.togglePinItem(gIdx, iIdx, item.x || 1, item.y || 1); syncState(isPinned ? "Unpinned tile" : "Pinned tile to grid"); }}
-        title={isPinned ? "Unpin from fixed grid coordinates" : "Pin tile to exact desktop (x, y) grid coordinates"}
-      >
-        {isPinned ? "Unpin" : "Pin"}
-      </button>
-      {#if isPinned}
-        <input
-          class="et-coord mono"
-          type="number"
-          min="1"
-          max={colsInContainer}
-          value={item.x || 1}
-          onchange={(e) => { tx.setItemCoords(gIdx, iIdx, Number((e.currentTarget as HTMLInputElement).value), item.y || 1); syncState(); }}
-          aria-label="Grid X column"
-          title="Start column (X)"
-        />
-        <input
-          class="et-coord mono"
-          type="number"
-          min="1"
-          max="32"
-          value={item.y || 1}
-          onchange={(e) => { tx.setItemCoords(gIdx, iIdx, item.x || 1, Number((e.currentTarget as HTMLInputElement).value)); syncState(); }}
-          aria-label="Grid Y row"
-          title="Start row (Y)"
-        />
-      {/if}
-      <button type="button" class="et-mini-btn" onclick={() => openEditStudio(gIdx, iIdx)}>Edit</button>
-      <button
-        type="button"
-        class="et-mini-btn danger"
-        onclick={() => { tx.removeItem(gIdx, iIdx); syncState("Removed tile"); }}
-        aria-label="Remove tile"
-      >×</button>
-    </div>
-  </div>
+  <div
+    class="et-select"
+    role="button"
+    tabindex="0"
+    aria-pressed={selectedID === item.id}
+    aria-label={`${item.name}: Enter to edit, Space to move`}
+    onclick={() => (selectedID = item.id)}
+    onkeydown={(ev) => onTileKeyDown(ev, gIdx, iIdx)}
+  ></div>
 
   <div class="et-preview" aria-hidden="true">
     <WidgetCard
@@ -593,25 +638,11 @@
   >◢</button>
 {/snippet}
 
+<div class="edit-shell" class:inspecting={Boolean(selected)}>
 <div class="edit-wrap" style={`max-width:${containerMaxCSS};`}>
-  <div class="card edit-toolbar">
-    <div class="tb-left">
-      <strong>Edit Mode</strong>
-      <span class="tb-sub mono">/b/{board.slug} · {boardCols} cols</span>
-      <button class="btn btn-secondary" disabled={!canUndo} onclick={() => { tx.undo(); syncState("Undone"); }}>Undo</button>
-      <button class="btn btn-secondary" disabled={!canRedo} onclick={() => { tx.redo(); syncState("Redone"); }}>Redo</button>
-      <button class="btn btn-primary" onclick={() => openAddStudio(groups.length > 0 ? 0 : -1)}>+ Add Tile / Widget</button>
-      <button class="btn btn-secondary" onclick={() => { tx.addGroup("New Group", boardCols); syncState("Added group"); }}>+ Group</button>
-      <button class="btn btn-secondary" onclick={openBoardSettings}>⚙ Board</button>
-      <button class="btn btn-secondary" onclick={() => (newBoardOpen = true)}>+ New Board</button>
-      <button class="btn btn-secondary" onclick={toggleYAML}>{yamlOpen ? "Hide YAML" : "YAML"}</button>
-    </div>
-    <div class="tb-right">
-      <button class="btn btn-ghost" onclick={onCancel}>Cancel</button>
-      <button class="btn btn-primary" disabled={saving} onclick={commitSave}>
-        {saving ? "Saving..." : "Save Layout"}
-      </button>
-    </div>
+  <div class="edit-banner">
+    <strong>Editing “{board.title}”</strong>
+    <span>Drag to move · click a tile to change it · layout changes go live when you save</span>
   </div>
 
   {#if errorMsg}
@@ -620,7 +651,8 @@
 
   <div class="sr-only" aria-live="polite">{liveAnnouncement}</div>
 
-  <!-- Standalone ungrouped canvas -->
+  <!-- Standalone ungrouped canvas (shown when populated, dragging, or explicitly opened) -->
+  {#if items.length > 0 || draggingItemID || showStandaloneCanvas}
   <section
     class="card edit-standalone"
     class:drop-hover={dropTargetGroupIdx === -1}
@@ -634,6 +666,9 @@
       <span class="mono" style="font-size:11px;color:var(--haze);">{items.length} tiles · {boardCols} cols</span>
       <div class="eg-actions" style="margin-left:auto;">
         <button type="button" class="btn btn-ghost eg-btn" onclick={() => openAddStudio(-1)}>+ Tile</button>
+        {#if items.length === 0}
+          <button type="button" class="btn btn-ghost eg-btn" onclick={() => (showStandaloneCanvas = false)}>Hide</button>
+        {/if}
       </div>
     </div>
     <div
@@ -651,6 +686,7 @@
           class:grabbed={grabbedKey?.g === -1 && grabbedKey?.i === iIdx}
           class:lifted={draggingItemID === item.id}
           class:resizing={resizingItemID === item.id}
+          class:selected={selectedID === item.id}
           style={isPinned
             ? `grid-column: ${Math.max(1, item.x || 1)} / span ${spanW}; grid-row: ${Math.max(1, item.y || 1)} / span ${spanH};`
             : `grid-column: span ${spanW}; grid-row: span ${spanH};`}
@@ -673,6 +709,7 @@
       {/if}
     </div>
   </section>
+  {/if}
 
   <!-- Group sections -->
   <div class="edit-board-grid" style={`grid-template-columns: repeat(${boardCols}, minmax(0, 1fr));`}>
@@ -680,7 +717,6 @@
       {@const gCols = groupColumns(group, boardCols)}
       {@const gW = clampSpan(group.w, boardCols, boardCols)}
       {@const gH = Math.max(0, Math.min(12, group.h || 0))}
-      {@const widthChoices = [...new Set([Math.max(2, Math.round(boardCols / 3)), Math.round(boardCols / 2), Math.round((boardCols * 2) / 3), boardCols])]}
       <div
         class="card edit-group"
         class:drop-hover={dropTargetGroupIdx === gIdx}
@@ -702,32 +738,33 @@
             title="Drag group to reorder"
             aria-label={`Reorder group ${group.name}`}
           >⋮⋮</button>
-          <input class="input eg-name" bind:value={group.name} aria-label="Group name" />
+          <input class="input eg-name" value={group.name} oninput={(e) => renameGroup(gIdx, e.currentTarget.value)} aria-label="Group name" />
 
-          <div class="eg-size-pills" title="Group width & auto/min height">
-            {#each widthChoices as wOpt}
-              <button
-                type="button"
-                class="sz-pill"
-                class:active={gW === wOpt}
-                onclick={() => { tx.resizeGroup(gIdx, wOpt, gH); syncState(`Group width ${wOpt}/${boardCols}`); }}
-              >{wOpt === boardCols ? "Full" : wOpt}</button>
-            {/each}
-            <button
-              type="button"
-              class="sz-pill"
-              onclick={() => { tx.resizeGroup(gIdx, gW, Math.max(0, gH - 1)); syncState(); }}
-              title="Decrease min rows (0 = Auto fit contents)"
-            >-H</button>
-            <span class="mono" style="font-size:11px;color:var(--haze);min-width:30px;text-align:center;">
-              {gH === 0 ? "Auto" : `${gH}r`}
-            </span>
-            <button
-              type="button"
-              class="sz-pill"
-              onclick={() => { tx.resizeGroup(gIdx, gW, Math.min(12, gH + 1)); syncState(); }}
-              title="Increase min rows"
-            >+H</button>
+          <div class="eg-size">
+            <select
+              class="input"
+              aria-label={`Width of group ${group.name}`}
+              value={gW}
+              onchange={(e) => { tx.resizeGroup(gIdx, Number(e.currentTarget.value), gH); syncState("Group width changed"); }}
+            >
+              {#each sizeOptions(boardCols) as o}
+                <option value={o.w}>{o.label} width</option>
+              {/each}
+              {#if !sizeOptions(boardCols).some((o) => o.w === gW)}
+                <option value={gW}>{gW} columns</option>
+              {/if}
+            </select>
+            <select
+              class="input"
+              aria-label={`Minimum height of group ${group.name}`}
+              value={gH}
+              onchange={(e) => { tx.resizeGroup(gIdx, gW, Number(e.currentTarget.value)); syncState("Group height changed"); }}
+            >
+              <option value={0}>Fit height</option>
+              {#each Array.from({ length: 12 }, (_, n) => n + 1) as n}
+                <option value={n}>{n} rows high</option>
+              {/each}
+            </select>
           </div>
 
           <div class="eg-actions">
@@ -751,6 +788,7 @@
               class:grabbed={grabbedKey?.g === gIdx && grabbedKey?.i === iIdx}
               class:lifted={draggingItemID === item.id}
               class:resizing={resizingItemID === item.id}
+          class:selected={selectedID === item.id}
               style={isPinned
                 ? `grid-column: ${Math.max(1, item.x || 1)} / span ${spanW}; grid-row: ${Math.max(1, item.y || 1)} / span ${spanH};`
                 : `grid-column: span ${spanW}; grid-row: span ${spanH};`}
@@ -776,12 +814,171 @@
   </div>
 </div>
 
+{#if selected && selectedBounds}
+  {@const it = selected.item}
+  {@const isPinned = Boolean((it.x && it.x > 0) || (it.y && it.y > 0))}
+  <aside class="card inspector" aria-label={`Settings for ${it.name}`}>
+    <div class="ins-head">
+      <h3>{it.name}</h3>
+      <button type="button" class="btn btn-secondary" onclick={() => (selectedID = "")}>Done</button>
+    </div>
+    {#if it.discovered}
+      <p class="hint">Found from container labels. Change it in your Docker or Kubernetes setup.</p>
+    {:else}
+      <label class="f">
+        <span>Name</span>
+        <input class="input" value={it.name} onchange={(e) => patchSelected({ name: e.currentTarget.value.trim() || it.name })} />
+      </label>
+      <label class="f">
+        <span>Link when clicked</span>
+        <input class="input" value={it.href || ""} placeholder="https://service.lan" onchange={(e) => patchSelected({ href: e.currentTarget.value.trim() || undefined })} />
+      </label>
+      {#if it.widget?.url !== undefined && it.widget.url !== ""}
+        <label class="f">
+          <span>Service address</span>
+          <input class="input" value={it.widget.url} onchange={(e) => it.widget && patchSelected({ widget: { ...it.widget, url: e.currentTarget.value.trim() } })} />
+        </label>
+      {/if}
+    {/if}
+
+    <div class="f">
+      <span>Width</span>
+      <div class="sizes">
+        {#each sizeOptions(selected.cols).filter((o) => o.w >= selectedBounds.minW && o.w <= selectedBounds.maxW) as o}
+          <button
+            type="button"
+            aria-pressed={clampSpan(it.w, 3, selected.cols) === o.w}
+            onclick={() => { tx.setItemSize(selected.g, selected.i, o.w, clampSpan(it.h, 1, 12), selectedBounds); syncState(`Width: ${o.label}`); }}
+          >
+            <i style={`width:${Math.round((o.w / selected.cols) * 44) + 6}px`}></i>{o.label}
+          </button>
+        {/each}
+      </div>
+    </div>
+    <label class="f">
+      <span>Height</span>
+      <select
+        class="input"
+        value={clampSpan(it.h, 1, 12)}
+        onchange={(e) => { tx.setItemSize(selected.g, selected.i, clampSpan(it.w, 3, selected.cols), Number(e.currentTarget.value), selectedBounds); syncState("Height changed"); }}
+      >
+        {#each Array.from({ length: selectedBounds.maxH - selectedBounds.minH + 1 }, (_, n) => n + selectedBounds.minH) as n}
+          <option value={n}>{n === 1 ? "1 row" : `${n} rows`}</option>
+        {/each}
+      </select>
+    </label>
+
+    <details class="f">
+      <summary>Fixed position</summary>
+      <button
+        type="button"
+        class="btn btn-secondary"
+        onclick={() => { tx.togglePinItem(selected.g, selected.i, it.x || 1, it.y || 1); syncState(isPinned ? "Unpinned tile" : "Pinned tile"); }}
+      >{isPinned ? "Let it flow again" : "Pin to a grid cell"}</button>
+      {#if isPinned}
+        <div class="row-2">
+          <label class="f">
+            <span>Column</span>
+            <input class="input mono" type="number" min="1" max={selected.cols} value={it.x || 1} onchange={(e) => { tx.setItemCoords(selected.g, selected.i, Number(e.currentTarget.value), it.y || 1); syncState(); }} />
+          </label>
+          <label class="f">
+            <span>Row</span>
+            <input class="input mono" type="number" min="1" max="32" value={it.y || 1} onchange={(e) => { tx.setItemCoords(selected.g, selected.i, it.x || 1, Number(e.currentTarget.value)); syncState(); }} />
+          </label>
+        </div>
+      {/if}
+    </details>
+
+    {#if !it.discovered}
+      {#if it.widget?.has_secrets}
+        <p class="hint">A credential is saved on the server. It is never sent to the browser.</p>
+      {/if}
+      <button type="button" class="btn btn-secondary" onclick={() => openEditStudio(selected.g, selected.i)}>Connection, icon and more…</button>
+      <button type="button" class="btn btn-danger" onclick={() => removeTile(selected.g, selected.i)}>Remove tile</button>
+    {/if}
+  </aside>
+{/if}
+</div>
+
+<div class="dock" class:inspecting={Boolean(selected)} role="toolbar" aria-label="Edit actions">
+  <button type="button" class="btn btn-primary" onclick={() => openAddStudio(groups.length > 0 ? 0 : -1)}>+ Add</button>
+  <span class="sep"></span>
+  <button type="button" class="btn btn-ghost" disabled={!canUndo} onclick={undo} aria-label="Undo" title="Undo">↶</button>
+  <button type="button" class="btn btn-ghost" disabled={!canRedo} onclick={() => { tx.redo(); syncState("Redone"); }} aria-label="Redo" title="Redo">↷</button>
+  <button type="button" class="btn btn-ghost" popovertarget="edit-more" aria-label="More actions" title="More actions">⋯</button>
+  <span class="sep"></span>
+  <button type="button" class="btn btn-ghost" onclick={onCancel}>{dirty ? "Discard" : "Close"}</button>
+  <button type="button" class="btn btn-primary" disabled={saving || !dirty} onclick={commitSave}>
+    {saving ? "Saving…" : "Save"}
+  </button>
+</div>
+
+<div id="edit-more" class="more-menu card" popover>
+  <button type="button" popovertarget="edit-more" popovertargetaction="hide" onclick={() => { tx.addGroup("New Group", boardCols); syncState("Added group"); }}>New group</button>
+  <button type="button" popovertarget="edit-more" popovertargetaction="hide" onclick={() => { showStandaloneCanvas = true; openAddStudio(-1); }}>Tile outside a group</button>
+  <button type="button" popovertarget="edit-more" popovertargetaction="hide" onclick={() => (newBoardOpen = true)}>New board</button>
+  {#if isAdmin && authMode !== "none"}
+    <button type="button" popovertarget="edit-more" popovertargetaction="hide" onclick={() => (shareOpen = true)}>Who can see this board</button>
+  {/if}
+  <button type="button" popovertarget="edit-more" popovertargetaction="hide" onclick={openBoardSettings}>Board layout</button>
+  <button type="button" popovertarget="edit-more" popovertargetaction="hide" onclick={toggleYAML}>{yamlOpen ? "Hide YAML" : "Edit as YAML"}</button>
+</div>
+
+{#if toast}
+  <div class="toast" role="status">
+    <span>{toast}</span>
+    <button type="button" disabled={!canUndo} onclick={undo}>Undo</button>
+  </div>
+{/if}
+
+{#if shareOpen}
+  <ShareDialog
+    slug={board.slug}
+    title={board.title}
+    revision={activeRevision}
+    {viewAccess}
+    {editAccess}
+    onChanged={(p) => {
+      activeRevision = p.revision;
+      viewAccess = p.view_access ?? viewAccess;
+      editAccess = p.edit_access ?? editAccess;
+      onMetaUpdated?.({
+        revision: p.revision,
+        title: board.title,
+        cols: boardCols,
+        max_width: boardMaxWidth,
+        row_height_px: boardRowHeightPx,
+        kiosk: Boolean(board.kiosk),
+        view_access: p.view_access,
+        edit_access: p.edit_access,
+      });
+    }}
+    onClose={() => (shareOpen = false)}
+  />
+{/if}
+
 {#if yamlOpen && YamlDrawerComp}
   <YamlDrawerComp
     boardSlug={board.slug}
     revision={activeRevision}
     highlightName={lastTouchedName}
-    onSaved={() => onSaved()}
+    onSaved={async (newRev) => {
+      activeRevision = newRev;
+      if (!canUndo) {
+        try {
+          const fresh = await api<BoardPayload>(`/api/boards/${encodeURIComponent(board.slug)}`);
+          const n = normalizeInitial(fresh.items || [], fresh.groups || []);
+          tx.items = n.items;
+          tx.groups = n.groups;
+          baseline = JSON.stringify(n);
+          syncState("YAML saved & synced");
+        } catch {
+          liveAnnouncement = "YAML saved";
+        }
+      } else {
+        liveAnnouncement = "YAML saved (pending canvas changes preserved)";
+      }
+    }}
     onClose={() => (yamlOpen = false)}
   />
 {/if}
@@ -803,7 +1000,7 @@
 {#if boardSettingsOpen}
   <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Board Settings">
     <form class="card modal-card" onsubmit={submitBoardSettings}>
-      <h3>Board Settings · <span class="mono">/b/{board.slug}</span></h3>
+      <h3>Board layout · <span class="mono">/b/{board.slug}</span></h3>
       <label class="f">
         <span>Board Title</span>
         <input class="input" bind:value={editTitle} required />
@@ -836,17 +1033,9 @@
             <option value={136}>Tall (136px)</option>
           </select>
         </label>
-        <label class="f">
-          <span>Visibility</span>
-          <select class="input" bind:value={editView}>
-            <option value="public">Public</option>
-            <option value="authenticated">Signed-in users only</option>
-            <option value="admin">Admins only</option>
-          </select>
-        </label>
       </div>
       <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
-        <input type="checkbox" bind:checked={editKiosk} /> Enable Kiosk mode (hides topbar & controls)
+        <input type="checkbox" bind:checked={editKiosk} /> Kiosk mode (hides the top bar and controls for everyone)
       </label>
       {#if metaErr}
         <div class="err-banner">{metaErr}</div>
@@ -854,7 +1043,7 @@
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
         <button type="button" class="btn btn-ghost" onclick={() => (boardSettingsOpen = false)}>Cancel</button>
         <button type="submit" class="btn btn-primary" disabled={savingMeta}>
-          {savingMeta ? "Saving..." : "Apply Board Settings"}
+          {savingMeta ? "Saving..." : "Apply"}
         </button>
       </div>
     </form>
@@ -909,10 +1098,10 @@
           </select>
         </label>
         <label class="f">
-          <span>Visibility</span>
+          <span>Who can see it</span>
           <select class="input" bind:value={newBoardView}>
-            <option value="public">Public</option>
-            <option value="authenticated">Signed-in users</option>
+            <option value="public">Anyone who can open Deck</option>
+            <option value="authenticated">Signed-in people</option>
             <option value="admin">Admins only</option>
           </select>
         </label>
@@ -934,35 +1123,178 @@
 {/if}
 
 <style>
+  .edit-shell {
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+  }
   .edit-wrap {
+    flex: 1;
+    min-width: 0;
     margin: 0 auto;
-    padding: 20px;
+    padding: 20px 20px 96px;
     display: flex;
     flex-direction: column;
     gap: 18px;
   }
-  .edit-toolbar {
+  .edit-banner {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    align-items: baseline;
+    padding: 8px 14px;
+    border-radius: var(--radius-btn);
+    background: var(--compass-wash);
+    font-size: 13px;
+    color: var(--compass-text);
+  }
+  .edit-banner span {
+    color: var(--mist);
+    font-size: 12px;
+  }
+  .inspector {
     position: sticky;
     top: 12px;
-    z-index: 30;
-    padding: 10px 14px;
+    width: 300px;
+    flex-shrink: 0;
+    margin: 20px 20px 0 0;
+    max-height: calc(100vh - 100px);
+    overflow: auto;
+    padding: 16px;
     display: flex;
-    flex-wrap: wrap;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .ins-head {
+    display: flex;
     justify-content: space-between;
     align-items: center;
-    gap: 10px;
-    background: var(--pier-raised);
+    gap: 8px;
   }
-  .tb-left,
-  .tb-right {
+  .ins-head h3 {
+    margin: 0;
+    font-size: 16px;
+    overflow-wrap: anywhere;
+  }
+  .inspector .btn {
+    flex-shrink: 0;
+  }
+  .inspector details summary {
+    cursor: pointer;
+    color: var(--mist);
+  }
+  .inspector details[open] summary {
+    margin-bottom: 8px;
+  }
+  .inspector details > .btn {
+    width: 100%;
+    margin-bottom: 8px;
+  }
+  .sizes {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .sizes button {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 2px;
+    background: transparent;
+    border: 1px solid var(--rope-strong);
+    border-radius: var(--radius-btn);
+    color: var(--mist);
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .sizes i {
+    height: 14px;
+    border-radius: 3px;
+    background: var(--rope-stronger);
+  }
+  .sizes button[aria-pressed="true"] {
+    border-color: var(--compass);
+    background: var(--compass-wash);
+    color: var(--compass-text);
+  }
+  .sizes button[aria-pressed="true"] i {
+    background: var(--compass);
+  }
+  .dock {
+    position: fixed;
+    left: 50%;
+    bottom: 12px;
+    translate: -50% 0;
+    z-index: 40;
     display: flex;
     align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
+    gap: 4px;
+    padding: 6px;
+    width: max-content;
+    max-width: calc(100vw - 16px);
+    background: var(--pier-raised);
+    border-radius: var(--radius-card);
+    box-shadow: 0 0 0 1px var(--rope-strong), 0 12px 32px rgba(0, 0, 0, 0.35);
   }
-  .tb-sub {
-    font-size: 12px;
-    color: var(--compass-text);
+  .dock .sep {
+    width: 1px;
+    height: 20px;
+    background: var(--rope-strong);
+    margin: 0 4px;
+  }
+  .more-menu {
+    position: fixed;
+    inset: auto 0 72px 0;
+    margin: 0 auto;
+    width: 240px;
+    padding: 4px;
+    border: none;
+    background: var(--pier-raised);
+    color: var(--foam);
+  }
+  .more-menu:popover-open {
+    display: flex;
+    flex-direction: column;
+  }
+  .more-menu button {
+    text-align: left;
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    padding: 8px 10px;
+    min-height: 36px;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .more-menu button:hover {
+    background: var(--rope);
+  }
+  .toast {
+    position: fixed;
+    left: 50%;
+    bottom: 74px;
+    translate: -50% 0;
+    z-index: 41;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: max-content;
+    max-width: calc(100vw - 16px);
+    padding: 6px 6px 6px 14px;
+    border-radius: 10px;
+    background: var(--foam);
+    color: var(--deep-water);
+    font-size: 13px;
+  }
+  .toast button {
+    border: none;
+    background: transparent;
+    color: inherit;
+    font-weight: 600;
+    padding: 6px 10px;
+    cursor: pointer;
+    text-decoration: underline;
   }
   .err-banner {
     padding: 10px 14px;
@@ -1019,26 +1351,13 @@
   .eg-name {
     max-width: 190px;
   }
-  .eg-size-pills {
+  .eg-size {
     display: flex;
-    align-items: center;
-    gap: 4px;
+    gap: 6px;
     margin-left: auto;
   }
-  .sz-pill {
-    border: 1px solid var(--rope-strong);
-    background: var(--well);
-    color: var(--mist);
-    border-radius: 5px;
-    padding: 3px 6px;
-    font-size: 11px;
-    cursor: pointer;
-  }
-  .sz-pill.active {
-    border-color: var(--compass);
-    background: var(--compass-wash);
-    color: var(--compass-text);
-    font-weight: 600;
+  .eg-size .input {
+    width: auto;
   }
   .eg-actions {
     display: flex;
@@ -1082,59 +1401,16 @@
   .edit-tile.grabbed {
     box-shadow: 0 0 0 2px var(--compass), 0 0 0 6px var(--compass-wash);
   }
-  .et-bar {
-    position: relative;
+  .et-select {
+    position: absolute;
+    inset: 0;
     z-index: 2;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 8px;
-    border-bottom: 1px solid var(--rope);
-    background: color-mix(in srgb, var(--pier-raised) 88%, transparent);
-    border-radius: 12px 12px 0 0;
-  }
-  .et-grab-btn {
-    border: none;
-    background: transparent;
-    padding: 0;
+    border-radius: 12px;
     cursor: grab;
-    font-size: 10px;
-    color: var(--haze);
   }
-  .et-bar-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-wrap: wrap;
-  }
-  .et-mini-btn {
-    border: 1px solid var(--rope-strong);
-    background: var(--pier);
-    color: var(--mist);
-    border-radius: 5px;
-    padding: 1px 6px;
-    font-size: 10px;
-    cursor: pointer;
-  }
-  .et-mini-btn.pin-active {
-    border-color: var(--compass);
-    background: var(--compass-wash);
-    color: var(--compass-text);
-    font-weight: 600;
-  }
-  .et-mini-btn.danger {
-    color: var(--adrift-text);
-  }
-  .et-coord {
-    width: 34px;
-    height: 20px;
-    padding: 0 4px;
-    font-size: 10px;
-    border: 1px solid var(--rope-strong);
-    background: var(--well);
-    color: var(--foam);
-    border-radius: 4px;
+  .edit-tile.selected {
+    outline: 2px solid var(--compass);
+    box-shadow: 0 0 0 5px var(--compass-wash);
   }
   .et-preview {
     pointer-events: none;
@@ -1233,7 +1509,49 @@
       grid-row: span 1 !important;
     }
   }
+  @media (max-width: 1023px) {
+    /* the side panel becomes a bottom sheet */
+    .inspector {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      top: auto;
+      width: auto;
+      max-height: 65vh;
+      margin: 0;
+      z-index: 45;
+      border-radius: 16px 16px 0 0;
+      background: var(--pier-raised);
+      box-shadow: 0 -8px 32px rgba(0, 0, 0, 0.45);
+    }
+    .dock.inspecting {
+      display: none;
+    }
+    .edit-shell.inspecting .edit-wrap {
+      padding-bottom: 70vh;
+    }
+  }
   @media (max-width: 639px) {
+    .eg-btn,
+    .eg-handle,
+    .dock .btn {
+      min-width: 40px;
+      min-height: 44px;
+    }
+    .dock {
+      gap: 2px;
+    }
+    .dock .btn {
+      padding: 0 10px;
+    }
+    .dock .sep,
+    .edit-banner span {
+      display: none;
+    }
+    .eg-size {
+      margin-left: 0;
+    }
     .edit-board-grid,
     .edit-grid {
       grid-template-columns: 1fr !important;

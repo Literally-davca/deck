@@ -38,6 +38,7 @@ type lruItem struct {
 type EngineCache struct {
 	mu      sync.Mutex
 	maxSize int
+	rev     string
 	ll      *list.List
 	items   map[string]*list.Element
 	sf      singleflight.Group
@@ -104,6 +105,34 @@ func (c *EngineCache) GetOrFetch(ctx context.Context, key string, ttl time.Durat
 		}
 	}
 	return CacheResult{Error: err.Error(), FetchedAt: now}
+}
+
+func (c *EngineCache) SetRevision(rev string) {
+	if rev == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.rev == "" {
+		c.rev = rev
+		return
+	}
+	if c.rev != rev {
+		c.rev = rev
+		for k := range c.items {
+			delete(c.items, k)
+		}
+		c.ll.Init()
+	}
+}
+
+func (c *EngineCache) Invalidate() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k := range c.items {
+		delete(c.items, k)
+	}
+	c.ll.Init()
 }
 
 func (c *EngineCache) peek(key string) (lruItem, bool) {

@@ -58,7 +58,11 @@ func main() {
 	sse := api.NewSSEHub()
 
 	if tok := authSvc.EnsureBootstrapToken(listenAddr); tok != "" {
-		log.Info("first-run onboarding setup token (one-time use)", "token", tok)
+		if authSvc.NeedsPasswordRecovery() {
+			log.Warn("admin password recovery token (one-time use)", "token", tok)
+		} else {
+			log.Info("first-run onboarding setup token (one-time use)", "token", tok)
+		}
 	}
 
 	cfgMgr.OnChange(func(s *config.Snapshot) {

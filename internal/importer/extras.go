@@ -3,9 +3,11 @@ package importer
 import (
 	"database/sql"
 	"fmt"
+	"html"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"go.yaml.in/yaml/v4"
 	_ "modernc.org/sqlite"
@@ -13,7 +15,10 @@ import (
 	"deck/internal/config"
 )
 
-var anchorRe = regexp.MustCompile(`(?is)<a\b[^>]*href=["']([^"']+)["'][^>]*>([^<]+)</a>`)
+var (
+	bookmarkTagRe = regexp.MustCompile(`(?is)<h3\b[^>]*>(.*?)</h3>|<a\b[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>|<dl\b|</dl\b`)
+	stripHTMLRe   = regexp.MustCompile(`<[^>]+>`)
+)
 
 // parseDashy converts Dashy conf.yml sections and items into Deck groups.
 func parseDashy(files map[string][]byte) (*Result, error) {
@@ -81,7 +86,12 @@ func parseHeimdall(files map[string][]byte) (*Result, error) {
 	}
 	defer db.Close()
 
-	rows, err := db.Query(`SELECT title, url, COALESCE(icon, ''), COALESCE(appdescription, '') FROM items WHERE deleted_at IS NULL ORDER BY "order" ASC`)
+	rows, err := db.Query(`SELECT title, url, COALESCE(icon, ''), COALESCE(appdescription, ''), COALESCE(type, 0) FROM items WHERE deleted_at IS NULL ORDER BY "order" ASC`)
+	hasType := true
+	if err != nil {
+		hasType = false
+		rows, err = db.Query(`SELECT title, url, COALESCE(icon, ''), COALESCE(appdescription, '') FROM items WHERE deleted_at IS NULL ORDER BY "order" ASC`)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("read Heimdall items table: %w", err)
 	}
@@ -90,36 +100,107 @@ func parseHeimdall(files map[string][]byte) (*Result, error) {
 	grp := config.GroupConfig{Name: "Heimdall Apps"}
 	for rows.Next() {
 		var title, href, icon, desc string
-		if rows.Scan(&title, &href, &icon, &desc) == nil {
-			grp.Items = append(grp.Items, config.ItemConfig{
-				ID:          sanitizeKey(title),
-				Name:        title,
-				Href:        href,
-				Icon:        icon,
-				Description: desc,
-			})
+		var itemType int
+		var scanErr error
+		if hasType {
+			scanErr = rows.Scan(&title, &href, &icon, &desc, &itemType)
+		} else {
+			scanErr = rows.Scan(&title, &href, &icon, &desc)
 		}
+		if scanErr != nil || itemType != 0 || strings.TrimSpace(href) == "" {
+			continue
+		}
+		normIcon := strings.TrimSpace(icon)
+		if strings.Contains(normIcon, "/") || strings.Contains(normIcon, `\`) {
+			normIcon = filepath.Base(filepath.FromSlash(normIcon))
+		}
+		grp.Items = append(grp.Items, config.ItemConfig{
+			ID:          sanitizeKey(html.UnescapeString(title)),
+			Name:        html.UnescapeString(title),
+			Href:        strings.TrimSpace(href),
+			Icon:        normIcon,
+			Description: html.UnescapeString(desc),
+		})
 	}
 	cfg := &config.DeckConfig{Version: 1, Groups: []config.GroupConfig{grp}}
 	return finalizeResult("heimdall", cfg, map[string]string{}, "", nil, nil)
 }
 
-// parseBookmarksHTML extracts links from standard Netscape browser bookmarks.html exports.
+// parseBookmarksHTML extracts folder hierarchy and links from Netscape browser bookmarks.html exports.
 func parseBookmarksHTML(files map[string][]byte) (*Result, error) {
+	const maxBookmarkItems = 25000
 	var raw []byte
 	for _, b := range files {
 		raw = b
 		break
 	}
-	matches := anchorRe.FindAllStringSubmatch(string(raw), 500)
-	grp := config.GroupConfig{Name: "Bookmarks"}
-	for i, m := range matches {
-		grp.Items = append(grp.Items, config.ItemConfig{
-			ID:   fmt.Sprintf("bm_%d_%s", i, sanitizeKey(m[2])),
-			Name: m[2],
-			Href: m[1],
-		})
+	tokens := bookmarkTagRe.FindAllStringSubmatch(string(raw), -1)
+	var groups []config.GroupConfig
+	groupIndex := map[string]int{}
+	ensureGroup := func(name string) int {
+		if idx, ok := groupIndex[name]; ok {
+			return idx
+		}
+		idx := len(groups)
+		groupIndex[name] = idx
+		groups = append(groups, config.GroupConfig{Name: name})
+		return idx
 	}
-	cfg := &config.DeckConfig{Version: 1, Groups: []config.GroupConfig{grp}}
-	return finalizeResult("bookmarks", cfg, map[string]string{}, "", nil, nil)
+
+	stack := []string{"Bookmarks"}
+	pendingFolder := ""
+	count := 0
+	var warnings []string
+	truncated := false
+	for _, m := range tokens {
+		tag := strings.ToLower(m[0])
+		switch {
+		case strings.HasPrefix(tag, "<h3"):
+			folderName := strings.TrimSpace(html.UnescapeString(stripHTMLRe.ReplaceAllString(m[1], "")))
+			if folderName != "" {
+				pendingFolder = folderName
+			}
+		case strings.HasPrefix(tag, "<dl"):
+			if pendingFolder != "" {
+				stack = append(stack, pendingFolder)
+				pendingFolder = ""
+			} else if len(stack) > 0 {
+				stack = append(stack, stack[len(stack)-1])
+			}
+		case strings.HasPrefix(tag, "</dl"):
+			if len(stack) > 1 {
+				stack = stack[:len(stack)-1]
+			}
+			pendingFolder = ""
+		default:
+			href := strings.TrimSpace(html.UnescapeString(m[2]))
+			title := strings.TrimSpace(html.UnescapeString(stripHTMLRe.ReplaceAllString(m[3], "")))
+			if href == "" || title == "" {
+				continue
+			}
+			if count >= maxBookmarkItems {
+				truncated = true
+				continue
+			}
+			folder := "Bookmarks"
+			if len(stack) > 0 {
+				folder = stack[len(stack)-1]
+			}
+			gi := ensureGroup(folder)
+			groups[gi].Items = append(groups[gi].Items, config.ItemConfig{
+				ID:   fmt.Sprintf("bm_%d_%s", count, sanitizeKey(title)),
+				Name: title,
+				Href: href,
+			})
+			count++
+		}
+	}
+	if truncated {
+		warnings = append(warnings, fmt.Sprintf("Bookmarks file exceeded %d items; remaining links were omitted", maxBookmarkItems))
+	}
+	if len(groups) == 0 {
+		groups = []config.GroupConfig{{Name: "Bookmarks"}}
+	}
+	cfg := &config.DeckConfig{Version: 1, Groups: groups}
+	return finalizeResult("bookmarks", cfg, map[string]string{}, "", warnings, nil)
 }

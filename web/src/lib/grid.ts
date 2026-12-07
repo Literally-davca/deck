@@ -13,6 +13,17 @@ export function clampSpan(v: number | undefined, fallback = 3, max = 24): number
   return Math.max(1, Math.min(max, n));
 }
 
+// Named widths instead of raw column counts.
+export function sizeOptions(cols: number): Array<{ label: string; w: number }> {
+  const all = [
+    { label: "Small", w: Math.max(1, Math.round(cols / 4)) },
+    { label: "Medium", w: Math.round(cols / 3) },
+    { label: "Wide", w: Math.round(cols / 2) },
+    { label: "Full row", w: cols },
+  ];
+  return all.filter((o, i) => all.findIndex((x) => x.w === o.w) === i);
+}
+
 export function groupColumns(g: Pick<GroupConfig, "w" | "cols"> | undefined, boardCols = 12): number {
   const maxC = clampSpan(boardCols, 12, 24);
   if (!g) return maxC;
@@ -210,7 +221,7 @@ export class GridTransaction {
   addGroup(name: string, boardCols = 12): void {
     this.snapshot();
     // h: 0 means auto-size to fit widgets inside cleanly
-    this.groups.push({ name: name.trim() || "New Group", w: boardCols, h: 0, items: [] });
+    this.groups.push({ id: `group-${Date.now().toString(36)}`, name: name.trim() || "New Group", w: boardCols, h: 0, items: [] });
   }
 
   moveGroup(fromIdx: number, toIdx: number, recordUndo = true): void {

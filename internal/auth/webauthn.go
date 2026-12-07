@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -65,6 +66,9 @@ func webauthnForRequest(r *http.Request) (*webauthn.WebAuthn, error) {
 	if host == "" {
 		host = "localhost"
 	}
+	if net.ParseIP(host) != nil {
+		return nil, errors.New("passkeys require a domain name or localhost (WebAuthn does not allow raw IP hosts)")
+	}
 	scheme := "http"
 	if isHTTPSRequest(r) {
 		scheme = "https"
@@ -77,10 +81,13 @@ func webauthnForRequest(r *http.Request) (*webauthn.WebAuthn, error) {
 	})
 }
 
-// BeginRegistration starts passkey creation for an authenticated local user.
+// BeginRegistration starts passkey creation for an authenticated local user (creating a user record if bootstrap admin).
 func (p *PasskeyManager) BeginRegistration(ctx context.Context, r *http.Request, username string) (*protocol.CredentialCreation, string, error) {
 	wa, err := webauthnForRequest(r)
 	if err != nil {
+		return nil, "", err
+	}
+	if err := p.ensureUserRow(ctx, username); err != nil {
 		return nil, "", err
 	}
 	u, err := p.loadUser(ctx, username)
@@ -94,6 +101,21 @@ func (p *PasskeyManager) BeginRegistration(ctx context.Context, r *http.Request,
 	cid := randB64(18)
 	p.saveCeremony(cid, username, session)
 	return opts, cid, nil
+}
+
+func (p *PasskeyManager) ensureUserRow(ctx context.Context, username string) error {
+	db, err := p.db.Open()
+	if err != nil {
+		return err
+	}
+	var exists int
+	if err := db.QueryRowContext(ctx, `SELECT 1 FROM users WHERE username = ?`, username).Scan(&exists); err == nil {
+		return nil
+	}
+	_, err = db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO users (username, display_name, role, groups_json, password_hash, created_at) VALUES (?, ?, ?, ?, '', ?)`,
+		username, "Admin", RoleAdmin, "[]", time.Now().UTC().Format(time.RFC3339))
+	return err
 }
 
 // FinishRegistration verifies attestation and stores the credential in SQLite.
@@ -117,18 +139,15 @@ func (p *PasskeyManager) FinishRegistration(ctx context.Context, r *http.Request
 	return p.saveCredential(ctx, entry.username, name, cred)
 }
 
-// BeginLogin starts a passwordless/passkey sign-in ceremony for username.
+// BeginLogin starts a passwordless/passkey sign-in ceremony with a uniform error to prevent user enumeration.
 func (p *PasskeyManager) BeginLogin(ctx context.Context, r *http.Request, username string) (*protocol.CredentialAssertion, string, error) {
 	wa, err := webauthnForRequest(r)
 	if err != nil {
 		return nil, "", err
 	}
 	u, err := p.loadUser(ctx, username)
-	if err != nil {
-		return nil, "", err
-	}
-	if len(u.creds) == 0 {
-		return nil, "", errors.New("no passkeys registered for user")
+	if err != nil || len(u.creds) == 0 {
+		return nil, "", errors.New("passkey sign-in unavailable for this account")
 	}
 	opts, session, err := wa.BeginLogin(u)
 	if err != nil {

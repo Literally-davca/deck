@@ -2,10 +2,13 @@ package auth
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +35,7 @@ type oidcStatePayload struct {
 
 // OIDCManager handles lazy OIDC discovery, PKCE flows, and zero-DB JIT group mapping.
 type OIDCManager struct {
+	cfgMgr   *config.Manager
 	mu       sync.Mutex
 	issuer   string
 	caBundle string
@@ -39,8 +43,60 @@ type OIDCManager struct {
 }
 
 // NewOIDCManager creates a lazy OIDC manager (never fails startup if IdP is temporarily offline).
-func NewOIDCManager() *OIDCManager {
-	return &OIDCManager{}
+func NewOIDCManager(cfgMgr *config.Manager) *OIDCManager {
+	return &OIDCManager{cfgMgr: cfgMgr}
+}
+
+func (m *OIDCManager) stateSigningKey() ([]byte, error) {
+	if m.cfgMgr == nil {
+		return nil, errors.New("oidc state key unavailable")
+	}
+	keyHex, err := config.EnsureSessionKey(m.cfgMgr.DataDir())
+	if err != nil {
+		return nil, err
+	}
+	key, err := hex.DecodeString(keyHex)
+	if err != nil || len(key) < 32 {
+		return nil, errors.New("invalid session key")
+	}
+	return key[:32], nil
+}
+
+func (m *OIDCManager) signStateCookie(raw []byte) (string, error) {
+	key, err := m.stateSigningKey()
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write(raw)
+	payloadB64 := base64.RawURLEncoding.EncodeToString(raw)
+	sigB64 := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return payloadB64 + "." + sigB64, nil
+}
+
+func (m *OIDCManager) verifyStateCookie(cookieVal string) ([]byte, bool) {
+	parts := strings.Split(cookieVal, ".")
+	if len(parts) != 2 {
+		return nil, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return nil, false
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, false
+	}
+	key, err := m.stateSigningKey()
+	if err != nil {
+		return nil, false
+	}
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write(raw)
+	if !hmac.Equal(sig, mac.Sum(nil)) {
+		return nil, false
+	}
+	return raw, true
 }
 
 // Invalidate clears cached OIDC discovery metadata so updated UI settings take effect immediately.
@@ -141,9 +197,13 @@ func (m *OIDCManager) StartLogin(w http.ResponseWriter, r *http.Request, cfg *co
 		Verifier:  verifier,
 		ExpiresAt: time.Now().Add(10 * time.Minute).Unix(),
 	})
+	signedCookie, err := m.signStateCookie(raw)
+	if err != nil {
+		return err
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     oidcStateCookie,
-		Value:    base64.RawURLEncoding.EncodeToString(raw),
+		Value:    signedCookie,
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
@@ -155,16 +215,25 @@ func (m *OIDCManager) StartLogin(w http.ResponseWriter, r *http.Request, cfg *co
 	return nil
 }
 
-// HandleCallback validates state/nonce/PKCE and maps groups claim via explicit allowlists.
-func (m *OIDCManager) HandleCallback(r *http.Request, cfg *config.DeckConfig, secrets *config.Secrets) (Actor, error) {
+// HandleCallback validates HMAC state/nonce/PKCE, clears the one-time cookie, and maps groups claim via explicit allowlists.
+func (m *OIDCManager) HandleCallback(w http.ResponseWriter, r *http.Request, cfg *config.DeckConfig, secrets *config.Secrets) (Actor, error) {
+	defer http.SetCookie(w, &http.Cookie{
+		Name:     oidcStateCookie,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   isHTTPSRequest(r),
+		MaxAge:   -1,
+	})
 	oc := cfg.Auth.OIDC
 	c, err := r.Cookie(oidcStateCookie)
 	if err != nil {
 		return Actor{}, errors.New("missing OIDC login state")
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(c.Value)
-	if err != nil {
-		return Actor{}, errors.New("invalid OIDC state")
+	raw, ok := m.verifyStateCookie(c.Value)
+	if !ok {
+		return Actor{}, errors.New("invalid OIDC state signature")
 	}
 	var st oidcStatePayload
 	if err := json.Unmarshal(raw, &st); err != nil || time.Now().Unix() > st.ExpiresAt {

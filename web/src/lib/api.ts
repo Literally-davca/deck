@@ -30,6 +30,7 @@ export interface PinnedLink {
 export interface BootstrapResponse {
   initialized: boolean;
   needs_setup_token?: boolean;
+  needs_password_reset?: boolean;
   version: string;
   actor?: Actor;
   auth_mode?: string;
@@ -38,6 +39,7 @@ export interface BootstrapResponse {
   oidc_auto_redirect?: boolean;
   oidc_hide_local?: boolean;
   passkeys_enabled?: boolean;
+  local_users_enabled?: boolean;
   theme?: ThemeConfig;
   revision?: string;
   read_only?: boolean;
@@ -51,6 +53,13 @@ export interface TabWidgetConfig {
   widget: WidgetConfig;
 }
 
+export interface WidgetFieldSpec {
+  label: string;
+  path: string;
+  unit?: string;
+  format?: string;
+}
+
 export interface WidgetConfig {
   type: string;
   url?: string;
@@ -59,7 +68,9 @@ export interface WidgetConfig {
   username?: string;
   password?: string;
   token?: string;
+  headers?: Record<string, string>;
   method?: string;
+  body?: string;
   refresh?: string;
   cadence?: string;
   source?: string;
@@ -69,6 +80,7 @@ export interface WidgetConfig {
   confirm?: boolean;
   confirm_text?: string;
   clear_secrets?: string[];
+  fields?: WidgetFieldSpec[];
   options?: Record<string, unknown>;
   tabs?: TabWidgetConfig[];
   has_secrets?: boolean;
@@ -165,6 +177,8 @@ export interface BoardSummary {
   title: string;
   can_edit: boolean;
   kiosk?: boolean;
+  /** only sent to people who may edit the board */
+  view_access?: string[];
 }
 
 export interface BoardPayload {
@@ -178,7 +192,8 @@ export interface BoardPayload {
   groups: GroupConfig[];
   can_edit: boolean;
   kiosk: boolean;
-  view_access?: string;
+  view_access?: string[] | string;
+  edit_access?: string[] | string;
   revision: string;
   read_only: boolean;
   source_file?: string;
@@ -192,9 +207,35 @@ export interface PersonalBookmark {
   icon?: string;
 }
 
-function getCSRFCookie(): string {
+export function getCSRFCookie(): string {
   const m = document.cookie.match(/(?:^|;\s*)deck_csrf=([^;]+)/);
   return m ? decodeURIComponent(m[1]) : "1";
+}
+
+export function appendKioskToken(path: string): string {
+  if (typeof window === "undefined") return path;
+  const tok = new URLSearchParams(window.location.search).get("token")?.trim();
+  if (!tok || /[?&]token=/.test(path)) return path;
+  return `${path}${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(tok)}`;
+}
+
+export function safeHref(raw?: string): string {
+  if (!raw) return "";
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return "";
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("/") || trimmed.startsWith("#") || trimmed.startsWith("./")) {
+    return trimmed;
+  }
+  const schemeMatch = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase();
+    return scheme === "http" || scheme === "https" || scheme === "mailto" ? trimmed : "";
+  }
+  return trimmed.includes(":") ? "" : trimmed;
 }
 
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -206,7 +247,8 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
       headers.set("Content-Type", "application/json");
     }
   }
-  const res = await fetch(path, { ...init, headers, credentials: "same-origin" });
+  const target = path.startsWith("/api/") ? appendKioskToken(path) : path;
+  const res = await fetch(target, { ...init, headers, credentials: "same-origin" });
   if (res.status === 204) {
     return undefined as T;
   }

@@ -14,12 +14,12 @@ const watchDebounce = 500 * time.Millisecond
 
 // Watcher monitors deck.yaml, secrets.yaml, !include: files, and custom.css for external edits.
 type Watcher struct {
-	mgr       *Manager
-	onCSS     func()
-	watcher   *fsnotify.Watcher
-	mu        sync.Mutex
-	watching  map[string]bool
-	cssPath   string
+	mgr      *Manager
+	onCSS    func()
+	watcher  *fsnotify.Watcher
+	mu       sync.Mutex
+	watching map[string]bool
+	cssPath  string
 }
 
 // NewWatcher creates an fsnotify watcher bound to mgr.

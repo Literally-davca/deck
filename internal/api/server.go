@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -47,7 +48,7 @@ func NewServer(cfgMgr *config.Manager, db *store.DB, authSvc *auth.Service, widg
 		cfgMgr:   cfgMgr,
 		db:       db,
 		auth:     authSvc,
-		oidc:     auth.NewOIDCManager(),
+		oidc:     auth.NewOIDCManager(cfgMgr),
 		passkeys: auth.NewPasskeyManager(db),
 		widgets:  widgetSvc,
 		audit:    auditLog,
@@ -65,6 +66,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/bootstrap", s.handleBootstrap)
 	mux.HandleFunc("POST /api/setup", s.handleSetup)
+	mux.HandleFunc("POST /api/auth/recover", s.handleRecoverPassword)
 
 	// Auth, OIDC & Passkeys
 	mux.HandleFunc("GET /api/auth/me", s.handleMe)
@@ -108,6 +110,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/boards/{slug}/items/{id}/proxy/{endpoint}", s.handleProxyEndpoint)
 	mux.HandleFunc("POST /api/boards/{slug}/widgets/{id}/next", s.withCSRF(s.handleMemeNext))
 	mux.HandleFunc("GET /api/boards/{slug}/widgets/{id}/image", s.handleMemeImage)
+	mux.HandleFunc("GET /api/admin/discovery/containers", s.requireEditor(s.handleListDiscoverableContainers))
 	mux.HandleFunc("POST /api/admin/widgets/preview", s.requireEditor(s.withCSRF(s.handlePreviewWidget)))
 	mux.HandleFunc("GET /api/icons/{name}", s.handleIcon)
 	mux.HandleFunc("GET /api/admin/icons", s.requireEditor(s.handleListIcons))
@@ -136,6 +139,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/admin/backup/restore", s.requireAdmin(s.withCSRF(s.handleBackupRestore)))
 	mux.HandleFunc("GET /api/admin/users", s.requireAdmin(s.handleListUsers))
 	mux.HandleFunc("POST /api/admin/users", s.requireAdmin(s.withCSRF(s.handleCreateUser)))
+	mux.HandleFunc("PUT /api/admin/users/{username}", s.requireAdmin(s.withCSRF(s.handleUpdateUser)))
 	mux.HandleFunc("DELETE /api/admin/users/{username}", s.requireAdmin(s.withCSRF(s.handleDeleteUser)))
 	mux.HandleFunc("POST /api/admin/sessions/rotate", s.requireAdmin(s.withCSRF(s.handleRotateSessions)))
 	mux.HandleFunc("GET /api/admin/secrets", s.requireEditor(s.handleListSecrets))
@@ -154,6 +158,7 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "same-origin")
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; font-src 'self' data:; connect-src 'self'; frame-src 'self' http: https:; object-src 'none'; base-uri 'self'")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -233,10 +238,25 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
+	if snap == nil || snap.Config == nil {
+		resp["actor"] = auth.Actor{Role: "anonymous"}
+		resp["read_only"] = snap != nil && snap.ReadOnly
+		if snap != nil && snap.LastError != nil {
+			resp["config_error"] = snap.LastError
+		} else {
+			resp["config_error"] = &config.ParseError{File: "deck.yaml", Message: "Configuration failed to load; check deck.yaml on disk."}
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
 	act, _ := s.actorAndConfig(r)
 	clean := config.CleanConfigForClient(snap.Config)
 	resp["actor"] = act
 	resp["auth_mode"] = clean.Auth.Mode
+	if s.auth.NeedsPasswordRecovery() {
+		resp["needs_password_reset"] = true
+		resp["needs_setup_token"] = !s.auth.VerifyBootstrapToken("")
+	}
 	resp["oidc_enabled"] = clean.Auth.OIDC != nil && clean.Auth.OIDC.Enabled
 	if clean.Auth.OIDC != nil {
 		resp["oidc_display_name"] = clean.Auth.OIDC.DisplayName
@@ -244,10 +264,15 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		resp["oidc_hide_local"] = clean.Auth.OIDC.HideLocal
 	}
 	resp["passkeys_enabled"] = clean.Auth.PasskeysEnabled
+	resp["local_users_enabled"] = clean.Auth.LocalUsersEnabled
 	resp["theme"] = clean.Theme
 	resp["revision"] = snap.Revision
 	resp["read_only"] = snap.ReadOnly
-	resp["pinned_links"] = clean.PinnedLinks
+	if (strings.EqualFold(clean.Auth.Mode, "required") || clean.Auth.RequireForView) && !act.Authenticated {
+		resp["pinned_links"] = []config.PinnedLinkConfig{}
+	} else {
+		resp["pinned_links"] = clean.PinnedLinks
+	}
 	resp["ha_configured"] = clean.Integrations.HomeAssistant != nil && strings.TrimSpace(clean.Integrations.HomeAssistant.URL) != ""
 	if auth.CanAdmin(act) && snap.LastError != nil {
 		resp["config_error"] = snap.LastError
@@ -330,11 +355,51 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	s.auth.ClearBootstrapToken()
 	if req.AuthMode != "none" {
 		_ = s.auth.IssueSession(r.Context(), w, r, auth.Actor{
-			Subject: "admin", DisplayName: "Admin", Role: auth.RoleAdmin, Authenticated: true, AuthSource: "local",
+			Subject: "admin", DisplayName: "Admin", Role: auth.RoleAdmin, Authenticated: true, AuthSource: "local-bootstrap",
 		})
 	}
 	s.recordAudit(r, authActorOr("admin", auth.Actor{Subject: "setup"}), "setup.complete", "deck.yaml", req.AuthMode)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revision": snap.Revision})
+}
+
+func (s *Server) handleRecoverPassword(w http.ResponseWriter, r *http.Request) {
+	if !s.auth.NeedsPasswordRecovery() {
+		writeErr(w, http.StatusConflict, "Password recovery is not active")
+		return
+	}
+	var req struct {
+		SetupToken string `json:"setup_token"`
+		Password   string `json:"password"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	if !s.auth.VerifyBootstrapToken(req.SetupToken) {
+		writeErr(w, http.StatusForbidden, "Invalid recovery token (check server stdout)")
+		return
+	}
+	hash, err := auth.HashPassword(req.Password)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sec, err := config.LoadSecrets(s.cfgMgr.DataDir())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	sec.PasswordHash = hash
+	if err := config.SaveSecrets(s.cfgMgr.DataDir(), sec); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.auth.ClearBootstrapToken()
+	_ = s.auth.IssueSession(r.Context(), w, r, auth.Actor{
+		Subject: "admin", DisplayName: "Admin", Role: auth.RoleAdmin, Authenticated: true, AuthSource: "local-bootstrap",
+	})
+	s.recordAudit(r, "admin", "auth.recover", "secrets.yaml", "password reset")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
@@ -396,7 +461,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "Deck not initialized")
 		return
 	}
-	act, err := s.oidc.HandleCallback(r, snap.Config, snap.Secrets)
+	act, err := s.oidc.HandleCallback(w, r, snap.Config, snap.Secrets)
 	if err != nil {
 		s.recordAudit(r, "oidc", "auth.oidc.failed", "", err.Error())
 		http.Redirect(w, r, "/login?error=oidc_denied", http.StatusFound)
@@ -410,7 +475,16 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusFound)
 }
 
+func (s *Server) passkeysEnabled() bool {
+	snap := s.cfgMgr.Snapshot()
+	return snap != nil && snap.Config != nil && snap.Config.Auth.PasskeysEnabled
+}
+
 func (s *Server) handlePasskeyLoginBegin(w http.ResponseWriter, r *http.Request) {
+	if !s.passkeysEnabled() {
+		writeErr(w, http.StatusForbidden, "Passkeys are disabled")
+		return
+	}
 	var req struct {
 		Username string `json:"username"`
 	}
@@ -427,6 +501,10 @@ func (s *Server) handlePasskeyLoginBegin(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request) {
+	if !s.passkeysEnabled() {
+		writeErr(w, http.StatusForbidden, "Passkeys are disabled")
+		return
+	}
 	cid := r.URL.Query().Get("challenge_id")
 	act, err := s.passkeys.FinishLogin(r.Context(), r, cid)
 	if err != nil {
@@ -443,6 +521,10 @@ func (s *Server) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handlePasskeyList(w http.ResponseWriter, r *http.Request) {
+	if !s.passkeysEnabled() {
+		writeErr(w, http.StatusForbidden, "Passkeys are disabled")
+		return
+	}
 	act, _ := s.actorAndConfig(r)
 	list, err := s.passkeys.ListPasskeys(r.Context(), act.Subject)
 	if err != nil {
@@ -453,6 +535,10 @@ func (s *Server) handlePasskeyList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Request) {
+	if !s.passkeysEnabled() {
+		writeErr(w, http.StatusForbidden, "Passkeys are disabled")
+		return
+	}
 	act, _ := s.actorAndConfig(r)
 	opts, cid, err := s.passkeys.BeginRegistration(r.Context(), r, act.Subject)
 	if err != nil {
@@ -463,6 +549,10 @@ func (s *Server) handlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Request) {
+	if !s.passkeysEnabled() {
+		writeErr(w, http.StatusForbidden, "Passkeys are disabled")
+		return
+	}
 	cid := r.URL.Query().Get("challenge_id")
 	name := r.URL.Query().Get("name")
 	if err := s.passkeys.FinishRegistration(r.Context(), r, cid, name); err != nil {
@@ -475,6 +565,10 @@ func (s *Server) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handlePasskeyDelete(w http.ResponseWriter, r *http.Request) {
+	if !s.passkeysEnabled() {
+		writeErr(w, http.StatusForbidden, "Passkeys are disabled")
+		return
+	}
 	act, _ := s.actorAndConfig(r)
 	id := r.PathValue("id")
 	if err := s.passkeys.DeletePasskey(r.Context(), act.Subject, id); err != nil {
@@ -493,22 +587,27 @@ func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
 	}
 	clean := config.CleanConfigForClient(snap.Config)
 	type boardSummary struct {
-		Slug    string `json:"slug"`
-		Title   string `json:"title"`
-		CanEdit bool   `json:"can_edit"`
-		Kiosk   bool   `json:"kiosk,omitempty"`
+		Slug       string   `json:"slug"`
+		Title      string   `json:"title"`
+		CanEdit    bool     `json:"can_edit"`
+		Kiosk      bool     `json:"kiosk,omitempty"`
+		ViewAccess []string `json:"view_access,omitempty"`
 	}
 	var out []boardSummary
 	for _, b := range clean.EffectiveBoards() {
 		if !auth.CanViewBoard(act, clean, b) {
 			continue
 		}
-		out = append(out, boardSummary{
+		sum := boardSummary{
 			Slug:    b.Slug,
 			Title:   b.Title,
 			CanEdit: auth.CanEditBoard(act, clean, b),
 			Kiosk:   b.Kiosk || act.KioskBoard != "",
-		})
+		}
+		if sum.CanEdit {
+			sum.ViewAccess = b.Access.View
+		}
+		out = append(out, sum)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -550,11 +649,28 @@ func (s *Server) handleGetBoard(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	groups := cleanBoard.Groups
-	var discWarn string
-	if len(snap.Config.Discovery.Docker) > 0 && (b.Slug == "main" || b.Slug == snap.Config.DefaultBoard) {
-		discGroups, dw := discovery.DiscoverGroups(r.Context(), snap.Config, snap.Secrets)
-		discWarn = dw
-		groups = discovery.MergeBoardWithDiscovery(groups, discGroups)
+	var discWarns []string
+	if b.Slug == "main" || b.Slug == snap.Config.DefaultBoard {
+		if len(snap.Config.Discovery.Docker) > 0 {
+			discGroups, dw := discovery.DiscoverGroups(r.Context(), snap.Config, snap.Secrets)
+			if dw != "" {
+				discWarns = append(discWarns, dw)
+			}
+			groups = discovery.MergeBoardWithDiscovery(groups, discGroups)
+		}
+		if len(snap.Config.Discovery.Kubernetes) > 0 {
+			k8sGroups, kw := discovery.DiscoverKubernetesGroups(r.Context(), snap.Config, snap.Secrets)
+			if kw != "" {
+				discWarns = append(discWarns, kw)
+			}
+			groups = discovery.MergeBoardWithDiscovery(groups, k8sGroups)
+		}
+	}
+	discWarn := strings.Join(discWarns, "; ")
+	canEdit := auth.CanEditBoard(act, clean, b)
+	var editAccess []string
+	if canEdit {
+		editAccess = cleanBoard.Access.Edit
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -564,9 +680,11 @@ func (s *Server) handleGetBoard(w http.ResponseWriter, r *http.Request) {
 		"max_width":         cleanBoard.MaxWidth,
 		"row_height_px":     cleanBoard.RowHeightPx,
 		"rows":              cleanBoard.Rows,
+		"view_access":       cleanBoard.Access.View,
+		"edit_access":       editAccess,
 		"items":             cleanBoard.Items,
 		"groups":            groups,
-		"can_edit":          auth.CanEditBoard(act, clean, b),
+		"can_edit":          canEdit,
 		"kiosk":             cleanBoard.Kiosk || act.KioskBoard != "" || r.URL.Query().Get("kiosk") == "1",
 		"revision":          snap.Revision,
 		"read_only":         snap.ReadOnly,
@@ -588,7 +706,9 @@ type layoutWidgetInput struct {
 	Username     string                   `json:"username"`
 	Password     string                   `json:"password"`
 	Token        string                   `json:"token"`
+	Headers      map[string]string        `json:"headers"`
 	Method       string                   `json:"method"`
+	Body         string                   `json:"body"`
 	Refresh      string                   `json:"refresh"`
 	Cadence      string                   `json:"cadence"`
 	Source       string                   `json:"source"`
@@ -623,6 +743,7 @@ type layoutItemInput struct {
 	MaxH         int                `json:"max_h"`
 	X            *int               `json:"x"`
 	Y            *int               `json:"y"`
+	Discovered   bool               `json:"discovered"`
 	Widget       *layoutWidgetInput `json:"widget"`
 }
 
@@ -651,6 +772,13 @@ func convertWidgetInput(w *layoutWidgetInput, itemName string, validateSecretRef
 				return nil, fmt.Errorf("%s on %q must use ${secret:key} or ${ENV_VAR} reference (never store plaintext credentials in deck.yaml)", pair.field, itemName)
 			}
 		}
+		for hk, hv := range w.Headers {
+			low := strings.ToLower(strings.TrimSpace(hk))
+			isSensitive := low == "authorization" || low == "cookie" || strings.Contains(low, "token") || strings.Contains(low, "secret") || strings.Contains(low, "key") || strings.Contains(low, "auth")
+			if isSensitive && strings.TrimSpace(hv) != "" && !config.IsValidSecretRef(hv) && !strings.Contains(hv, "${secret:") && !strings.Contains(hv, "${") {
+				return nil, fmt.Errorf("sensitive header %q on %q must reference ${secret:key} or ${ENV_VAR}", hk, itemName)
+			}
+		}
 	}
 	var tabs []config.TabWidgetConfig
 	if len(w.Tabs) > 0 {
@@ -671,7 +799,9 @@ func convertWidgetInput(w *layoutWidgetInput, itemName string, validateSecretRef
 		Username:     strings.TrimSpace(w.Username),
 		Password:     strings.TrimSpace(w.Password),
 		Token:        strings.TrimSpace(w.Token),
+		Headers:      w.Headers,
 		Method:       w.Method,
+		Body:         w.Body,
 		Refresh:      w.Refresh,
 		Cadence:      w.Cadence,
 		Source:       w.Source,
@@ -687,6 +817,9 @@ func convertWidgetInput(w *layoutWidgetInput, itemName string, validateSecretRef
 }
 
 func convertLayoutItem(it layoutItemInput, cleared map[string]map[string]bool, validateSecretRefs bool) (config.ItemConfig, error) {
+	if it.Href != "" && !config.IsSafeHref(it.Href) {
+		return config.ItemConfig{}, fmt.Errorf("unsafe href scheme on %q (only http, https, mailto, or relative paths are allowed)", it.Name)
+	}
 	ic := config.ItemConfig{
 		ID:           it.ID,
 		Name:         it.Name,
@@ -728,16 +861,19 @@ func convertLayoutItem(it layoutItemInput, cleared map[string]map[string]bool, v
 
 func convertLayoutPayload(inItems []layoutItemInput, inGroups []layoutGroupInput) ([]config.ItemConfig, []config.GroupConfig, map[string]map[string]bool, error) {
 	cleared := map[string]map[string]bool{}
-	items := make([]config.ItemConfig, len(inItems))
-	for i, it := range inItems {
+	items := make([]config.ItemConfig, 0, len(inItems))
+	for _, it := range inItems {
+		if it.Discovered {
+			continue
+		}
 		ic, err := convertLayoutItem(it, cleared, true)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		items[i] = ic
+		items = append(items, ic)
 	}
-	groups := make([]config.GroupConfig, len(inGroups))
-	for gi, g := range inGroups {
+	groups := make([]config.GroupConfig, 0, len(inGroups))
+	for _, g := range inGroups {
 		gc := config.GroupConfig{
 			ID:        g.ID,
 			Name:      g.Name,
@@ -745,16 +881,24 @@ func convertLayoutPayload(inItems []layoutItemInput, inGroups []layoutGroupInput
 			W:         g.W,
 			H:         g.H,
 			Cols:      g.Cols,
-			Items:     make([]config.ItemConfig, len(g.Items)),
+			Items:     make([]config.ItemConfig, 0, len(g.Items)),
 		}
-		for ii, it := range g.Items {
+		sawDiscovered := false
+		for _, it := range g.Items {
+			if it.Discovered {
+				sawDiscovered = true
+				continue
+			}
 			ic, err := convertLayoutItem(it, cleared, true)
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			gc.Items[ii] = ic
+			gc.Items = append(gc.Items, ic)
 		}
-		groups[gi] = gc
+		if len(gc.Items) == 0 && sawDiscovered {
+			continue
+		}
+		groups = append(groups, gc)
 	}
 	return items, groups, cleared, nil
 }
@@ -783,6 +927,17 @@ func (s *Server) handleUpdateBoardLayout(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	isAdmin := auth.CanAdmin(act) || (snap != nil && strings.EqualFold(snap.Config.Auth.Mode, "none"))
+	if !isAdmin {
+		if len(cleared) > 0 {
+			writeErr(w, http.StatusForbidden, "Admin access required to clear widget secrets")
+			return
+		}
+		if err := config.ValidateNonAdminBoardWidgetChanges(b, items, groups, true); err != nil {
+			writeErr(w, http.StatusForbidden, err.Error())
+			return
+		}
+	}
 	newSnap, err := s.cfgMgr.ApplyBoardLayoutWithClears(b.Slug, req.Revision, items, groups, cleared)
 	if err != nil {
 		if errors.Is(err, config.ErrRevisionConflict) {
@@ -796,8 +951,10 @@ func (s *Server) handleUpdateBoardLayout(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if !isAdmin {
+		s.cfgMgr.MarkLastSaveByEditor(act.Subject, b.Slug, newSnap.Revision)
+	}
 	s.recordAudit(r, fallback(act.Subject, "editor"), "board.layout.save", b.Slug, "")
-	_ = snap
 	s.sse.Broadcast("config", newSnap.Revision)
 	writeJSON(w, http.StatusOK, map[string]any{"revision": newSnap.Revision})
 }
@@ -847,7 +1004,7 @@ func (s *Server) handleCreateBoard(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateBoardSettings(w http.ResponseWriter, r *http.Request) {
-	act, _, b, ok := s.findAuthorizedBoard(r, true)
+	act, snap, b, ok := s.findAuthorizedBoard(r, true)
 	if !ok {
 		if b != nil {
 			writeErr(w, http.StatusForbidden, "Edit access required")
@@ -857,20 +1014,25 @@ func (s *Server) handleUpdateBoardSettings(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req struct {
-		Revision    string   `json:"revision"`
-		Title       string   `json:"title"`
-		Cols        int      `json:"cols"`
-		MaxWidth    string   `json:"max_width"`
-		RowHeightPx int      `json:"row_height_px"`
-		Rows        int      `json:"rows"`
-		Kiosk       bool     `json:"kiosk"`
-		ViewAccess  []string `json:"view_access"`
+		Revision    string    `json:"revision"`
+		Title       *string   `json:"title"`
+		Cols        *int      `json:"cols"`
+		MaxWidth    *string   `json:"max_width"`
+		RowHeightPx *int      `json:"row_height_px"`
+		Rows        *int      `json:"rows"`
+		Kiosk       *bool     `json:"kiosk"`
+		ViewAccess  *[]string `json:"view_access"`
+		EditAccess  *[]string `json:"edit_access"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid board settings payload")
 		return
 	}
-	newSnap, err := s.cfgMgr.UpdateBoardMeta(req.Revision, b.Slug, config.BoardMetaUpdate{
+	if (req.ViewAccess != nil || req.EditAccess != nil) && !auth.CanAdmin(act) && snap != nil && !strings.EqualFold(snap.Config.Auth.Mode, "none") {
+		writeErr(w, http.StatusForbidden, "Admin access required to change board visibility")
+		return
+	}
+	newSnap, err := s.cfgMgr.UpdateBoardMeta(req.Revision, b.Slug, config.BoardMetaPatch{
 		Title:       req.Title,
 		Cols:        req.Cols,
 		MaxWidth:    req.MaxWidth,
@@ -878,6 +1040,7 @@ func (s *Server) handleUpdateBoardSettings(w http.ResponseWriter, r *http.Reques
 		Rows:        req.Rows,
 		Kiosk:       req.Kiosk,
 		ViewAccess:  req.ViewAccess,
+		EditAccess:  req.EditAccess,
 	})
 	if err != nil {
 		if errors.Is(err, config.ErrRevisionConflict) {
@@ -893,16 +1056,42 @@ func (s *Server) handleUpdateBoardSettings(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleGetBoardContainers(w http.ResponseWriter, r *http.Request) {
-	_, snap, _, ok := s.findAuthorizedBoard(r, false)
+	_, snap, b, ok := s.findAuthorizedBoard(r, false)
 	if !ok {
 		writeErr(w, http.StatusNotFound, "Board not found")
 		return
 	}
+	referenced := map[string]bool{}
+	for _, it := range b.Items {
+		if it.Container != "" {
+			referenced[it.Container] = true
+		}
+	}
+	for _, g := range b.Groups {
+		for _, it := range g.Items {
+			if it.Container != "" {
+				referenced[it.Container] = true
+			}
+		}
+	}
+	if len(snap.Config.Discovery.Docker) > 0 && (b.Slug == "main" || b.Slug == snap.Config.DefaultBoard) {
+		discGroups, _ := discovery.DiscoverGroups(r.Context(), snap.Config, snap.Secrets)
+		for _, dg := range discGroups {
+			for _, it := range dg.Items {
+				if it.Container != "" {
+					referenced[it.Container] = true
+				}
+			}
+		}
+	}
 	byName := map[string]discovery.ContainerInfo{}
-	if len(snap.Config.Discovery.Docker) > 0 {
+	if len(snap.Config.Discovery.Docker) > 0 && len(referenced) > 0 {
 		list, _ := discovery.CollectContainers(r.Context(), snap.Config, snap.Secrets)
 		for _, c := range list {
-			byName[c.Name] = c
+			if referenced[c.Name] || referenced[c.ID] {
+				c.Labels = nil
+				byName[c.Name] = c
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"containers": byName})
@@ -922,7 +1111,7 @@ func (s *Server) handleDeleteBoard(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetBoardYAML(w http.ResponseWriter, r *http.Request) {
-	_, _, b, ok := s.findAuthorizedBoard(r, true)
+	act, snap, b, ok := s.findAuthorizedBoard(r, true)
 	if !ok {
 		if b != nil {
 			writeErr(w, http.StatusForbidden, "Edit access required")
@@ -931,17 +1120,23 @@ func (s *Server) handleGetBoardYAML(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "Board not found")
 		return
 	}
-	raw, file, err := s.cfgMgr.ReadBoardRawYAML(b.Slug)
+	var raw, file string
+	var err error
+	if auth.CanAdmin(act) || (snap != nil && strings.EqualFold(snap.Config.Auth.Mode, "none")) {
+		raw, file, err = s.cfgMgr.ReadBoardRawYAML(b.Slug)
+	} else {
+		raw, file, err = s.cfgMgr.ReadBoardSubtreeYAML(b.Slug)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	snap := s.cfgMgr.Snapshot()
-	writeJSON(w, http.StatusOK, map[string]any{"file": file, "yaml": raw, "revision": snap.Revision})
+	curSnap := s.cfgMgr.Snapshot()
+	writeJSON(w, http.StatusOK, map[string]any{"file": file, "yaml": raw, "revision": curSnap.Revision})
 }
 
 func (s *Server) handlePutBoardYAML(w http.ResponseWriter, r *http.Request) {
-	act, _, b, ok := s.findAuthorizedBoard(r, true)
+	act, snap, b, ok := s.findAuthorizedBoard(r, true)
 	if !ok {
 		if b != nil {
 			writeErr(w, http.StatusForbidden, "Edit access required")
@@ -958,14 +1153,28 @@ func (s *Server) handlePutBoardYAML(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "Invalid request")
 		return
 	}
-	newSnap, err := s.cfgMgr.SaveRawYAML(b.Slug, req.Revision, req.YAML)
+	var newSnap *config.Snapshot
+	var err error
+	isAdmin := auth.CanAdmin(act) || (snap != nil && strings.EqualFold(snap.Config.Auth.Mode, "none"))
+	if isAdmin {
+		newSnap, err = s.cfgMgr.SaveRawYAML(b.Slug, req.Revision, req.YAML)
+	} else {
+		newSnap, err = s.cfgMgr.SaveBoardSubtreeYAML(b.Slug, req.Revision, req.YAML)
+	}
 	if err != nil {
 		if errors.Is(err, config.ErrRevisionConflict) {
 			writeErr(w, http.StatusConflict, err.Error())
 			return
 		}
+		if errors.Is(err, config.ErrAdminSecretRefRequired) || strings.Contains(err.Error(), "admin required") {
+			writeErr(w, http.StatusForbidden, err.Error())
+			return
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if !isAdmin {
+		s.cfgMgr.MarkLastSaveByEditor(act.Subject, b.Slug, newSnap.Revision)
 	}
 	s.recordAudit(r, fallback(act.Subject, "editor"), "board.yaml.save", b.Slug, "")
 	s.sse.Broadcast("config", newSnap.Revision)
@@ -973,13 +1182,24 @@ func (s *Server) handlePutBoardYAML(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBoardUndo(w http.ResponseWriter, r *http.Request) {
-	act, _, b, ok := s.findAuthorizedBoard(r, true)
+	act, snap, b, ok := s.findAuthorizedBoard(r, true)
 	if !ok {
 		writeErr(w, http.StatusForbidden, "Edit access required")
 		return
 	}
-	newSnap, err := s.cfgMgr.UndoLastSave()
+	isAdmin := auth.CanAdmin(act) || (snap != nil && strings.EqualFold(snap.Config.Auth.Mode, "none"))
+	var newSnap *config.Snapshot
+	var err error
+	if isAdmin {
+		newSnap, err = s.cfgMgr.UndoLastSave()
+	} else {
+		newSnap, err = s.cfgMgr.UndoLastBoardSaveByActor(act.Subject, b.Slug)
+	}
 	if err != nil {
+		if errors.Is(err, config.ErrUndoAdminRequired) {
+			writeErr(w, http.StatusForbidden, err.Error())
+			return
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -990,7 +1210,11 @@ func (s *Server) handleBoardUndo(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRotateKioskToken(w http.ResponseWriter, r *http.Request) {
 	act, snap, b, ok := s.findAuthorizedBoard(r, true)
-	if !ok || !auth.CanAdmin(act) && snap != nil && !strings.EqualFold(snap.Config.Auth.Mode, "none") {
+	if !ok || b == nil {
+		writeErr(w, http.StatusNotFound, "Board not found")
+		return
+	}
+	if !auth.CanAdmin(act) && snap != nil && !strings.EqualFold(snap.Config.Auth.Mode, "none") {
 		writeErr(w, http.StatusForbidden, "Admin access required")
 		return
 	}
@@ -1002,11 +1226,17 @@ func (s *Server) handleRotateKioskToken(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_, _ = s.cfgMgr.Load()
+	newSnap, err := s.cfgMgr.SetBoardKioskToken(b.Slug, "${secret:"+secKey+"}")
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	s.recordAudit(r, fallback(act.Subject, "admin"), "kiosk.token.rotate", b.Slug, "")
+	s.sse.Broadcast("config", newSnap.Revision)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"token": plain,
-		"url":   fmt.Sprintf("/b/%s?token=%s", b.Slug, plain),
+		"token":    plain,
+		"url":      fmt.Sprintf("/b/%s?token=%s", b.Slug, plain),
+		"revision": newSnap.Revision,
 	})
 }
 
@@ -1049,15 +1279,35 @@ func (s *Server) handlePutCustomCSS(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateTheme(w http.ResponseWriter, r *http.Request) {
 	snap := s.cfgMgr.Snapshot()
-	if snap == nil {
+	if snap == nil || snap.Config == nil {
 		writeErr(w, http.StatusConflict, "Deck not initialized")
+		return
+	}
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 256*1024))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid theme payload")
+		return
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(bodyBytes, &raw); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid theme payload")
+		return
+	}
+	themeRaw, hasTheme := raw["theme"]
+	if !hasTheme || len(bytesTrimSpace(themeRaw)) == 0 {
+		writeErr(w, http.StatusBadRequest, "theme object is required (expected {\"revision\":...,\"theme\":{...}})")
+		return
+	}
+	var themeFields map[string]any
+	if err := json.Unmarshal(themeRaw, &themeFields); err != nil || len(themeFields) == 0 {
+		writeErr(w, http.StatusBadRequest, "theme payload must contain at least one theme field")
 		return
 	}
 	var req struct {
 		Revision string             `json:"revision"`
 		Theme    config.ThemeConfig `json:"theme"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil {
+	if err := json.Unmarshal(bodyBytes, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid theme payload")
 		return
 	}
@@ -1076,6 +1326,10 @@ func (s *Server) handleUpdateTheme(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"revision": newSnap.Revision, "theme": newSnap.Config.Theme})
 }
 
+func bytesTrimSpace(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
+}
+
 func (s *Server) findItemInBoard(b *config.BoardSpec, id string) *config.ItemConfig {
 	for ii := range b.Items {
 		if b.Items[ii].ID == id {
@@ -1092,18 +1346,51 @@ func (s *Server) findItemInBoard(b *config.BoardSpec, id string) *config.ItemCon
 	return nil
 }
 
+func (s *Server) findItemWithDiscovery(ctx context.Context, snap *config.Snapshot, b *config.BoardSpec, id string) *config.ItemConfig {
+	if it := s.findItemInBoard(b, id); it != nil {
+		return it
+	}
+	if snap != nil && snap.Config != nil && (b.Slug == "main" || b.Slug == snap.Config.DefaultBoard) {
+		if len(snap.Config.Discovery.Docker) > 0 {
+			discGroups, _ := discovery.DiscoverGroups(ctx, snap.Config, snap.Secrets)
+			for gi := range discGroups {
+				for ii := range discGroups[gi].Items {
+					if discGroups[gi].Items[ii].ID == id {
+						candidate := discGroups[gi].Items[ii]
+						return &candidate
+					}
+				}
+			}
+		}
+		if len(snap.Config.Discovery.Kubernetes) > 0 {
+			k8sGroups, _ := discovery.DiscoverKubernetesGroups(ctx, snap.Config, snap.Secrets)
+			for gi := range k8sGroups {
+				for ii := range k8sGroups[gi].Items {
+					if k8sGroups[gi].Items[ii].ID == id {
+						candidate := k8sGroups[gi].Items[ii]
+						return &candidate
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Server) handleGetWidget(w http.ResponseWriter, r *http.Request) {
-	_, snap, b, ok := s.findAuthorizedBoard(r, false)
+	act, snap, b, ok := s.findAuthorizedBoard(r, false)
 	if !ok {
 		writeErr(w, http.StatusNotFound, "Board not found")
 		return
 	}
-	it := s.findItemInBoard(b, r.PathValue("id"))
+	it := s.findItemWithDiscovery(r.Context(), snap, b, r.PathValue("id"))
 	if it == nil {
 		writeErr(w, http.StatusNotFound, "Widget not found")
 		return
 	}
-	force := r.URL.Query().Get("refresh") == "1"
+	s.widgets.Cache().SetRevision(snap.Revision)
+	// Restrict ?refresh=1 cache bypass to authenticated users (or auth.mode=none).
+	force := r.URL.Query().Get("refresh") == "1" && (act.Authenticated || strings.EqualFold(snap.Config.Auth.Mode, "none"))
 	if it.Widget != nil && it.Widget.Type == "tabs" {
 		tabIdx, _ := strconv.Atoi(r.URL.Query().Get("tab"))
 		res := s.widgets.EvaluateWidgetTab(r.Context(), snap.Config, snap.Secrets, b, it, tabIdx, force)
@@ -1120,11 +1407,12 @@ func (s *Server) handleProxyEndpoint(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "Board not found")
 		return
 	}
-	it := s.findItemInBoard(b, r.PathValue("id"))
+	it := s.findItemWithDiscovery(r.Context(), snap, b, r.PathValue("id"))
 	if it == nil {
 		writeErr(w, http.StatusNotFound, "Item not found")
 		return
 	}
+	s.widgets.Cache().SetRevision(snap.Revision)
 	res := s.widgets.ProxyAllowedEndpoint(r.Context(), snap.Secrets, b.Slug, it, r.PathValue("endpoint"))
 	if res.Error != "" && res.Data == nil {
 		writeErr(w, http.StatusBadGateway, res.Error)
@@ -1221,6 +1509,10 @@ func (s *Server) handleUploadIcon(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteIcon(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if err := s.widgets.DeleteCustomIcon(name); err != nil {
+		if errors.Is(err, widgets.ErrIconNotFound) {
+			writeErr(w, http.StatusNotFound, "Icon not found")
+			return
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -1244,12 +1536,30 @@ func (s *Server) handleWidgetAction(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "Widget not found")
 		return
 	}
-	canAct := auth.CanEditBoard(act, snap.Config, b) || it.Widget.AllowViewers
+	tabIdx := 0
+	if qTab := r.URL.Query().Get("tab"); qTab != "" {
+		tabIdx, _ = strconv.Atoi(qTab)
+	} else if r.Body != nil {
+		var body struct {
+			Tab *int `json:"tab"`
+		}
+		if json.NewDecoder(io.LimitReader(r.Body, 1024)).Decode(&body) == nil && body.Tab != nil {
+			tabIdx = *body.Tab
+		}
+	}
+	childAllowViewers := false
+	if it.Widget.Type == "tabs" && len(it.Widget.Tabs) > 0 {
+		if tabIdx < 0 || tabIdx >= len(it.Widget.Tabs) {
+			tabIdx = 0
+		}
+		childAllowViewers = it.Widget.Tabs[tabIdx].Widget.AllowViewers
+	}
+	canAct := auth.CanEditBoard(act, snap.Config, b) || it.Widget.AllowViewers || childAllowViewers
 	if !canAct {
 		writeErr(w, http.StatusForbidden, "Edit access required for this widget action")
 		return
 	}
-	res, err := s.widgets.ExecuteWidgetAction(r.Context(), snap.Config, snap.Secrets, b.Slug, it)
+	res, err := s.widgets.ExecuteWidgetActionTab(r.Context(), snap.Config, snap.Secrets, b.Slug, it, tabIdx)
 	if err != nil {
 		s.recordAudit(r, fallback(act.Subject, "viewer"), "widget.action.failed", it.ID, err.Error())
 		writeErr(w, http.StatusBadGateway, err.Error())
@@ -1259,8 +1569,33 @@ func (s *Server) handleWidgetAction(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+// handleListDiscoverableContainers feeds the "Found on your network" suggestions: running containers
+// from the configured read-only Docker sources. Labels are never sent.
+func (s *Server) handleListDiscoverableContainers(w http.ResponseWriter, r *http.Request) {
+	_, snap := s.actorAndConfig(r)
+	type suggestion struct {
+		Name  string `json:"name"`
+		Image string `json:"image"`
+		Port  int    `json:"port,omitempty"`
+	}
+	out := []suggestion{}
+	if snap != nil && snap.Config != nil {
+		list, err := discovery.CollectContainers(r.Context(), snap.Config, snap.Secrets)
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		for _, c := range list {
+			if c.State == "running" {
+				out = append(out, suggestion{Name: c.Name, Image: c.Image, Port: c.Port})
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 func (s *Server) handlePreviewWidget(w http.ResponseWriter, r *http.Request) {
-	snap := s.cfgMgr.Snapshot()
+	act, snap := s.actorAndConfig(r)
 	if snap == nil || snap.Config == nil {
 		writeErr(w, http.StatusConflict, "Deck not initialized")
 		return
@@ -1280,19 +1615,13 @@ func (s *Server) handlePreviewWidget(w http.ResponseWriter, r *http.Request) {
 	}
 	item.ID = fallback(item.ID, "preview")
 	item.Name = fallback(item.Name, "Preview")
-	if item.Widget != nil && item.Widget.Type == "tabs" {
-		sec := &config.Secrets{Keys: map[string]string{}}
-		if snap.Secrets != nil {
-			for k, v := range snap.Secrets.Keys {
-				sec.Keys[k] = v
-			}
-		}
-		res := s.widgets.EvaluateWidgetTab(r.Context(), snap.Config, sec, &config.BoardSpec{Slug: "_preview"}, &item, 0, true)
-		writeJSON(w, http.StatusOK, res)
-		return
+
+	isAdmin := auth.CanAdmin(act) || strings.EqualFold(snap.Config.Auth.Mode, "none")
+	sec := &config.Secrets{
+		Keys:  map[string]string{},
+		NoEnv: !isAdmin,
 	}
-	sec := &config.Secrets{Keys: map[string]string{}}
-	if snap.Secrets != nil {
+	if isAdmin && snap.Secrets != nil {
 		for k, v := range snap.Secrets.Keys {
 			sec.Keys[k] = v
 		}
@@ -1302,13 +1631,22 @@ func (s *Server) handlePreviewWidget(w http.ResponseWriter, r *http.Request) {
 			sec.Keys[k] = v
 		}
 	}
+	if item.Widget != nil && item.Widget.Type == "tabs" {
+		res := s.widgets.EvaluateWidgetTab(r.Context(), snap.Config, sec, &config.BoardSpec{Slug: "_preview"}, &item, 0, true)
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
 	res := s.widgets.PreviewWidget(r.Context(), snap.Config, sec, &item)
 	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleListPinnedLinks(w http.ResponseWriter, r *http.Request) {
-	_, snap := s.actorAndConfig(r)
+	act, snap := s.actorAndConfig(r)
 	if snap == nil || snap.Config == nil {
+		writeJSON(w, http.StatusOK, []config.PinnedLinkConfig{})
+		return
+	}
+	if (strings.EqualFold(snap.Config.Auth.Mode, "required") || snap.Config.Auth.RequireForView) && !act.Authenticated {
 		writeJSON(w, http.StatusOK, []config.PinnedLinkConfig{})
 		return
 	}
@@ -1334,6 +1672,10 @@ func (s *Server) handleAddPinnedLink(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "title and href are required")
 		return
 	}
+	if !config.IsSafeHref(req.Href) {
+		writeErr(w, http.StatusBadRequest, "unsafe href scheme (only http, https, mailto, or relative paths are allowed)")
+		return
+	}
 	b := make([]byte, 6)
 	_, _ = rand.Read(b)
 	link := config.PinnedLinkConfig{
@@ -1342,8 +1684,7 @@ func (s *Server) handleAddPinnedLink(w http.ResponseWriter, r *http.Request) {
 		Href:  strings.TrimSpace(req.Href),
 		Icon:  strings.TrimSpace(req.Icon),
 	}
-	next := append(append([]config.PinnedLinkConfig{}, snap.Config.PinnedLinks...), link)
-	newSnap, err := s.cfgMgr.UpdatePinnedLinks(snap.Revision, next)
+	newSnap, err := s.cfgMgr.AddPinnedLink(link)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -1360,21 +1701,12 @@ func (s *Server) handleDeletePinnedLink(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	id := r.PathValue("id")
-	var next []config.PinnedLinkConfig
-	found := false
-	for _, pl := range snap.Config.PinnedLinks {
-		if pl.ID == id {
-			found = true
-			continue
-		}
-		next = append(next, pl)
-	}
-	if !found {
-		writeErr(w, http.StatusNotFound, "Pinned link not found")
-		return
-	}
-	newSnap, err := s.cfgMgr.UpdatePinnedLinks(snap.Revision, next)
+	newSnap, err := s.cfgMgr.DeletePinnedLink(id)
 	if err != nil {
+		if strings.Contains(err.Error(), "not found") {
+			writeErr(w, http.StatusNotFound, "Pinned link not found")
+			return
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -1402,6 +1734,10 @@ func (s *Server) handleAddMyBookmark(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil || req.Title == "" || req.Href == "" {
 		writeErr(w, http.StatusBadRequest, "title and href are required")
+		return
+	}
+	if !config.IsSafeHref(req.Href) {
+		writeErr(w, http.StatusBadRequest, "unsafe href scheme (only http, https, mailto, or relative paths are allowed)")
 		return
 	}
 	b := make([]byte, 8)
@@ -1586,18 +1922,45 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		Role        string   `json:"role"`
 		Password    string   `json:"password"`
 		Groups      []string `json:"groups"`
+		Update      bool     `json:"update"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid JSON")
 		return
 	}
-	if err := s.auth.CreateLocalUser(r.Context(), req.Username, req.DisplayName, req.Role, req.Password, req.Groups); err != nil {
+	err := s.auth.UpsertLocalUser(r.Context(), req.Username, req.DisplayName, req.Role, req.Password, req.Groups, req.Update)
+	if errors.Is(err, auth.ErrUserExists) {
+		writeErr(w, http.StatusConflict, "User already exists (use update action to modify)")
+		return
+	}
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	act, _ := s.actorAndConfig(r)
-	s.recordAudit(r, fallback(act.Subject, "admin"), "user.upsert", req.Username, req.Role)
+	s.recordAudit(r, fallback(act.Subject, "admin"), "user.create", req.Username, req.Role)
 	writeJSON(w, http.StatusCreated, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
+	target := strings.TrimSpace(r.PathValue("username"))
+	var req struct {
+		DisplayName string   `json:"display_name"`
+		Role        string   `json:"role"`
+		Password    string   `json:"password"`
+		Groups      []string `json:"groups"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	if err := s.auth.UpsertLocalUser(r.Context(), target, req.DisplayName, req.Role, req.Password, req.Groups, true); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	act, _ := s.actorAndConfig(r)
+	s.recordAudit(r, fallback(act.Subject, "admin"), "user.update", target, req.Role)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
@@ -1782,11 +2145,11 @@ func (s *Server) handleGetHomeAssistant(w http.ResponseWriter, _ *http.Request) 
 		ha = &config.HomeAssistantConfig{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"revision":   snap.Revision,
-		"url":        ha.URL,
-		"token_ref":  ha.Token,
-		"has_token":  strings.TrimSpace(ha.Token) != "",
-		"ca_bundle":  ha.CABundlePath,
+		"revision":  snap.Revision,
+		"url":       ha.URL,
+		"token_ref": ha.Token,
+		"has_token": strings.TrimSpace(ha.Token) != "",
+		"ca_bundle": ha.CABundlePath,
 	})
 }
 

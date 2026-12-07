@@ -196,7 +196,7 @@ func (m *MemeService) pickLocal(boardSlug, itemID, bucket string) (MemeEntry, er
 	dir := filepath.Join(m.dataDir, "memes")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return MemeEntry{}, errors.New("no memes found in config/memes/")
+		return MemeEntry{}, errors.New("no memes found in <dataDir>/memes/")
 	}
 	var files []string
 	for _, e := range entries {
@@ -209,7 +209,7 @@ func (m *MemeService) pickLocal(boardSlug, itemID, bucket string) (MemeEntry, er
 		}
 	}
 	if len(files) == 0 {
-		return MemeEntry{}, errors.New("config/memes/ has no supported images")
+		return MemeEntry{}, errors.New("<dataDir>/memes/ has no supported images")
 	}
 
 	key := boardSlug + ":" + itemID

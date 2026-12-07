@@ -2,6 +2,7 @@
   import { untrack } from "svelte";
   import {
     api,
+    safeHref,
     type Actor,
     type BoardPayload,
     type BoardSummary,
@@ -10,11 +11,14 @@
     type PinnedLink,
   } from "../lib/api";
   import { clampSpan, groupColumns } from "../lib/grid";
+  import { viewLevel, VIEW_BADGE } from "../lib/access";
+  import WatchStrip from "./WatchStrip.svelte";
   import WidgetCard from "./WidgetCard.svelte";
 
   interface Props {
     boards: BoardSummary[];
     board: BoardPayload | null;
+    boardLoading?: boolean;
     actor: Actor;
     authMode: string;
     activeSlug: string;
@@ -22,16 +26,21 @@
     containers?: Record<string, ContainerStatus>;
     onSelectBoard: (slug: string) => void;
     onEnterEdit: () => void;
+    onAddFirstTile?: () => void;
     onOpenSettings: () => void;
+    onOpenImport?: () => void;
     onOpenLogin: () => void;
     onLogout: () => void;
     onOpenCommandPalette?: () => void;
     onRefresh?: () => void;
+    onShare?: () => void;
+    onFixItem?: (itemID: string) => void;
   }
 
   let {
     boards,
     board,
+    boardLoading = false,
     actor,
     authMode,
     activeSlug,
@@ -39,11 +48,15 @@
     containers = {},
     onSelectBoard,
     onEnterEdit,
+    onAddFirstTile,
     onOpenSettings,
+    onOpenImport,
     onOpenLogin,
     onLogout,
     onOpenCommandPalette,
     onRefresh,
+    onShare,
+    onFixItem,
   }: Props = $props();
 
   let searchTerm = $state("");
@@ -120,6 +133,21 @@
     }
   }
 
+  const paletteKey =
+    typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘K" : "Ctrl K";
+  const canEditHere = $derived(Boolean(board?.can_edit && !board?.read_only && !board?.kiosk));
+  // Discovered tiles come from container labels, so there is nothing to edit.
+  const fixableIds = $derived(
+    new Set(
+      canEditHere
+        ? [...(board?.items || []), ...(board?.groups || []).flatMap((g) => g.items || [])]
+            .filter((it) => !it.discovered)
+            .map((it) => it.id)
+        : []
+    )
+  );
+  const fixTile = $derived(canEditHere ? onFixItem : undefined);
+
   const boardCols = $derived(board?.cols || 12);
   const boardMaxWidth = $derived(
     board?.max_width === "full" || board?.max_width === "100%"
@@ -162,6 +190,10 @@
   const showPinnedBar = $derived(
     !board?.kiosk && (globalPinnedLinks.length > 0 || actor.authenticated || canManageGlobalPins)
   );
+  const pinnedBarHasLinks = $derived(globalPinnedLinks.length > 0 || bookmarks.length > 0 || showBmForm);
+  const totalVisibleTiles = $derived(
+    filteredStandalone.length + filteredGroups.reduce((sum, g) => sum + (g.items?.length || 0), 0)
+  );
 </script>
 
 <svelte:window onkeydown={onGlobalKey} />
@@ -178,9 +210,13 @@
               <button
                 class="tab-btn"
                 class:active={b.slug === activeSlug}
+                aria-current={b.slug === activeSlug ? "page" : undefined}
                 onclick={() => onSelectBoard(b.slug)}
               >
                 {b.title}
+                {#if b.view_access && authMode !== "none"}
+                  <small>{VIEW_BADGE[viewLevel(b.view_access)]}</small>
+                {/if}
               </button>
             {/each}
           </nav>
@@ -188,16 +224,21 @@
       </div>
 
       <div class="top-actions">
-        <button type="button" class="btn btn-ghost cmd-pill" onclick={() => onOpenCommandPalette?.()} title="Command Palette (Ctrl+K)">
-          ⌘K
-        </button>
-        <input
-          bind:this={searchEl}
-          bind:value={searchTerm}
-          class="input search-box"
-          placeholder="Filter... (/)"
-          aria-label="Filter services"
-        />
+        <div class="search-field">
+          <input
+            bind:this={searchEl}
+            bind:value={searchTerm}
+            class="input search-box"
+            placeholder="Search services ( / )"
+            aria-label="Search services"
+          />
+          <button type="button" class="cmd-pill" onclick={() => onOpenCommandPalette?.()} title="Run an action or jump anywhere" aria-label="Open command palette">
+            {paletteKey}
+          </button>
+        </div>
+        {#if board && onShare && actor.role === "admin" && authMode !== "none" && !board.read_only}
+          <button class="btn btn-ghost" onclick={onShare}>Share</button>
+        {/if}
         {#if board?.can_edit && !board?.read_only}
           <button class="btn btn-secondary" onclick={onEnterEdit}>Edit</button>
         {/if}
@@ -205,7 +246,7 @@
           <button class="btn btn-ghost" onclick={onOpenSettings}>Settings</button>
         {/if}
         {#if actor.authenticated}
-          <button class="btn btn-ghost" onclick={onLogout}>Sign out ({actor.display_name || actor.subject})</button>
+          <button class="btn btn-ghost" onclick={onLogout} title={`Signed in as ${actor.display_name || actor.subject}`}>Sign out</button>
         {:else if authMode !== "none"}
           <button class="btn btn-primary" onclick={onOpenLogin}>Sign in</button>
         {/if}
@@ -221,12 +262,14 @@
   {/if}
 
   {#if showPinnedBar}
-    <section class="personal-bar">
+    <section class="personal-bar" class:is-empty={!pinnedBarHasLinks}>
       <div class="personal-head">
-        <span class="section-title">Pinned Links</span>
+        {#if pinnedBarHasLinks}
+          <span class="section-title">Pinned Links</span>
+        {/if}
         {#if actor.authenticated || canManageGlobalPins}
           <button
-            class="btn btn-ghost"
+            class="btn btn-ghost pin-add"
             onclick={() => {
               showBmForm = !showBmForm;
               if (!actor.authenticated && canManageGlobalPins) newBmScope = "global";
@@ -252,17 +295,27 @@
       {#if globalPinnedLinks.length > 0 || bookmarks.length > 0}
         <div class="bm-list">
           {#each globalPinnedLinks as gp}
+            {@const gpHref = safeHref(gp.href)}
             <div class="bm-chip card global-pin">
               <span class="pin-tag" title="Global pinned link visible to everyone">Global</span>
-              <a href={gp.href} target="_blank" rel="noopener noreferrer">{gp.title}</a>
+              {#if gpHref}
+                <a href={gpHref} target="_blank" rel="noopener noreferrer">{gp.title}</a>
+              {:else}
+                <span>{gp.title}</span>
+              {/if}
               {#if canManageGlobalPins}
                 <button class="bm-del" onclick={() => deleteGlobalPin(gp.id)} aria-label="Remove global pinned link">×</button>
               {/if}
             </div>
           {/each}
           {#each bookmarks as bm}
+            {@const bmHref = safeHref(bm.href)}
             <div class="bm-chip card">
-              <a href={bm.href} target="_blank" rel="noopener noreferrer">{bm.title}</a>
+              {#if bmHref}
+                <a href={bmHref} target="_blank" rel="noopener noreferrer">{bm.title}</a>
+              {:else}
+                <span>{bm.title}</span>
+              {/if}
               <button class="bm-del" onclick={() => deletePersonalBookmark(bm.id)} aria-label="Remove bookmark">×</button>
             </div>
           {/each}
@@ -271,17 +324,33 @@
     </section>
   {/if}
 
-  {#if !board}
+  {#if board && !searchTerm.trim()}
+    <WatchStrip boardSlug={board.slug} {fixableIds} onFix={fixTile} />
+  {/if}
+
+  {#if boardLoading && !board}
+    <div class="card empty-state" aria-busy="true">
+      <div class="skeleton" style="height:22px;width:180px;margin:0 auto 10px;"></div>
+      <p>Loading board...</p>
+    </div>
+  {:else if !board}
     <div class="card empty-state">
       <h2>No accessible boards</h2>
       <p>Your account does not currently have view access to any board, or no boards are configured.</p>
     </div>
-  {:else if filteredGroups.length === 0 && filteredStandalone.length === 0}
+  {:else if totalVisibleTiles === 0}
     <div class="card empty-state">
-      <h2>{searchTerm ? "No matching services" : "Add your first service or scan Docker"}</h2>
-      <p>{searchTerm ? "Try another search term." : "Switch to Edit mode or configure Docker discovery in Settings."}</p>
-      {#if board.can_edit && !board.read_only && !searchTerm}
-        <button class="btn btn-primary" onclick={onEnterEdit}>Open Edit Mode</button>
+      <h2>{searchTerm ? "No matching services" : "This board has no tiles yet"}</h2>
+      <p>{searchTerm ? "Try another search term." : "Add your first service or widget in Edit Mode, or import from Homepage, Homarr, Dashy, Glance, Heimdall, or Bookmarks."}</p>
+      {#if !searchTerm}
+        <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:12px;">
+          {#if board.can_edit && !board.read_only}
+            <button class="btn btn-primary" onclick={() => (onAddFirstTile ? onAddFirstTile() : onEnterEdit())}>+ Add Tile / Widget</button>
+          {/if}
+          {#if (actor.role === "admin" || authMode === "none") && onOpenImport}
+            <button class="btn btn-secondary" onclick={onOpenImport}>Import Services</button>
+          {/if}
+        </div>
       {/if}
     </div>
   {:else}
@@ -299,6 +368,7 @@
               canEdit={board.can_edit}
               groupCols={boardCols}
               containerStatus={item.container ? containers[item.container] || null : null}
+              onFix={item.discovered ? undefined : fixTile}
             />
           {/each}
         </div>
@@ -327,6 +397,7 @@
                 canEdit={board.can_edit}
                 groupCols={gCols}
                 containerStatus={item.container ? containers[item.container] || null : null}
+                onFix={item.discovered ? undefined : fixTile}
               />
             {/each}
           </div>
@@ -394,8 +465,13 @@
     gap: 8px;
     flex-wrap: wrap;
   }
+  .search-field {
+    position: relative;
+    width: 300px;
+  }
   .search-box {
-    width: 220px;
+    width: 100%;
+    padding-right: 64px;
   }
   .section-title {
     font-size: 13px;
@@ -415,9 +491,30 @@
     flex-direction: column;
   }
   .cmd-pill {
-    font-size: 12px;
+    position: absolute;
+    right: 5px;
+    top: 50%;
+    translate: 0 -50%;
+    border: 1px solid var(--rope-strong);
+    background: transparent;
+    color: var(--haze);
+    border-radius: 5px;
+    padding: 1px 6px;
+    font-size: 11px;
     font-family: var(--font-mono);
-    padding: 0 10px;
+    cursor: pointer;
+  }
+  .cmd-pill:hover {
+    color: var(--foam);
+  }
+  .tab-btn small {
+    font-size: 11px;
+    color: var(--haze);
+    margin-left: 4px;
+    font-weight: 400;
+  }
+  .pin-add {
+    margin-left: auto;
   }
   .board-groups-grid {
     display: grid;
@@ -535,11 +632,39 @@
     }
   }
   @media (max-width: 639px) {
+    .shell {
+      padding: 12px 12px 24px;
+      gap: 10px;
+    }
+    .topbar {
+      gap: 8px;
+      padding: 8px 0;
+    }
+    .cmd-pill,
+    .tab-btn small {
+      display: none;
+    }
+    .search-box {
+      padding-right: 10px;
+    }
+    .top-actions {
+      width: 100%;
+    }
+    .board-tabs {
+      overflow-x: auto;
+    }
+    .tab-btn {
+      min-height: 36px;
+      white-space: nowrap;
+    }
+    .personal-bar.is-empty {
+      display: none;
+    }
     .board-groups-grid,
     .deck-grid {
       grid-template-columns: 1fr !important;
     }
-    .search-box {
+    .search-field {
       width: 100%;
     }
   }

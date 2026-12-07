@@ -7,16 +7,24 @@
     type ItemConfig,
     type TabWidgetConfig,
     type WidgetConfig,
+    type WidgetFieldSpec,
   } from "../lib/api";
   import {
     COLOR_SWATCHES,
+    CREDENTIAL_HELP,
+    HTTP_JSON_RECIPES,
     MEME_PRESETS,
     TEMPLATE_CATEGORIES,
     WIDGET_TEMPLATES,
+    WIDGET_UI_DOCS_BASE,
     sampleDataForWidget,
+    templateIdForImage,
+    widgetDocURL,
     type TemplateCategory,
     type WidgetTemplate,
   } from "../lib/templates";
+  import { describeError } from "../lib/health";
+  import { sizeOptions } from "../lib/grid";
   import IconPicker from "./IconPicker.svelte";
   import WidgetCard from "./WidgetCard.svelte";
 
@@ -50,9 +58,22 @@
   // Gallery filters
   let catFilter = $state<TemplateCategory>("all");
   let searchQuery = $state("");
+  let failedTplIcons = $state<Record<string, boolean>>({});
+
+  function tplInitials(label: string): string {
+    const words = label.trim().split(/[\s/\-()]+/).filter(Boolean);
+    if (words.length >= 2) return (words[0][0] + words[1][0]).toUpperCase();
+    return label.slice(0, 2).toUpperCase() || "?";
+  }
+
+  // Safe deep clone that works on Svelte 5 $state/$props reactive Proxies without DataCloneError.
+  function clonePlain<T>(val: T): T {
+    if (val === undefined || val === null) return val;
+    return JSON.parse(JSON.stringify($state.snapshot(val as never))) as T;
+  }
 
   // Item form state
-  const initIt = untrack(() => existingItem);
+  const initIt = untrack(() => (existingItem ? clonePlain(existingItem) : null));
   let targetGroupIdx = $state(untrack(() => (editGroupIdx !== null ? editGroupIdx : initialGroupIdx)));
   let itemID = $state(initIt?.id || "");
   let name = $state(initIt?.name || "");
@@ -75,6 +96,7 @@
   // Widget fields
   let widgetType = $state(initIt?.widget?.type || "");
   let widgetURL = $state(initIt?.widget?.url || "");
+  let widgetSocket = $state(initIt?.widget?.socket || "");
   let widgetRefresh = $state(initIt?.widget?.refresh || "");
   let allowViewers = $state(Boolean(initIt?.widget?.allow_viewers));
   let confirmAction = $state(Boolean(initIt?.widget?.confirm));
@@ -101,10 +123,11 @@
   let beszelSystem = $state(String(initOpts.system || ""));
   let proxmoxInsecureTLS = $state(Boolean(initOpts.insecure_tls));
   let tailscaleTailnet = $state(String(initOpts.tailnet || "-"));
+  let unifiSite = $state(String(initOpts.site || "default"));
   let tabsList = $state<TabWidgetConfig[]>(
     untrack(() =>
       initIt?.widget?.tabs && initIt.widget.tabs.length > 0
-        ? structuredClone(initIt.widget.tabs)
+        ? clonePlain(initIt.widget.tabs)
         : [
             { label: "Host", widget: { type: "server-stats" } },
             { label: "Containers", widget: { type: "docker-containers" } },
@@ -121,6 +144,32 @@
   let searchPlaceholder = $state(String(initOpts.placeholder || "Search..."));
   let calLabel = $state(String(initOpts.label || "Today"));
   let iframeHeight = $state(Number(initOpts.height_px || 260));
+  let httpFields = $state<WidgetFieldSpec[]>(
+    untrack(() => (initIt?.widget?.fields ? clonePlain(initIt.widget.fields) : []))
+  );
+  let httpMethod = $state<"GET" | "POST">(
+    untrack(() => (initIt?.widget?.method?.toUpperCase() === "POST" ? "POST" : "GET"))
+  );
+  let httpBody = $state(untrack(() => initIt?.widget?.body || ""));
+  let httpHeaders = $state<Array<{ key: string; value: string }>>([]);
+  let httpRecipe = $state("");
+
+  function applyHTTPJSONRecipe(recipeId: string) {
+    httpRecipe = recipeId;
+    const rec = HTTP_JSON_RECIPES.find((r) => r.id === recipeId);
+    if (!rec) return;
+    if (!name.trim()) name = rec.label;
+    if (!widgetURL.trim() || widgetURL === "https://api.example.lan/status") {
+      widgetURL = rec.urlPlaceholder;
+    }
+    httpMethod = rec.method;
+    httpBody = rec.body || "";
+    httpHeaders = rec.headers ? clonePlain(rec.headers) : [];
+    httpFields = clonePlain(rec.fields);
+    previewData = sampleDataForWidget(buildDraftItem(false));
+    previewStatus = "sample";
+    previewError = "";
+  }
 
   // Meme options
   let memePreset = $state(String(initOpts.preset || ""));
@@ -147,13 +196,18 @@
   let previewData = $state<Record<string, unknown> | null>(null);
   let previewLoading = $state(false);
   let previewError = $state("");
-  let previewStatus = $state<"sample" | "loading" | "live" | "offline">("sample");
   let previewLatencyMs = $state<number | null>(null);
+  let previewStatus = $state<"sample" | "loading" | "live" | "offline" | "not-executed">("sample");
 
   const secretTargetField = $derived.by(() => {
     switch (widgetType) {
       case "adguard":
       case "beszel":
+      case "npm":
+      case "unifi":
+      case "opnsense":
+      case "wg-easy":
+      case "qbittorrent":
         return "password";
       case "jellyfin":
       case "plex":
@@ -165,11 +219,19 @@
       case "proxmox":
       case "tailscale":
       case "speedtest-tracker":
+      case "paperless":
+      case "nextcloud":
+      case "gitea":
+      case "traefik":
         return "token";
       default:
         return "api_key";
     }
   });
+
+  const needsUsernameUI = $derived(
+    ["adguard", "beszel", "nextcloud", "traefik", "npm", "unifi", "opnsense", "qbittorrent"].includes(widgetType)
+  );
 
   const needsSecretUI = $derived(
     [
@@ -187,6 +249,21 @@
       "proxmox",
       "tailscale",
       "speedtest-tracker",
+      "immich",
+      "paperless",
+      "nextcloud",
+      "gitea",
+      "traefik",
+      "npm",
+      "unifi",
+      "opnsense",
+      "wg-easy",
+      "prowlarr",
+      "bazarr",
+      "overseerr",
+      "tautulli",
+      "qbittorrent",
+      "sabnzbd",
     ].includes(widgetType) || (widgetType === "action" && actionMode === "webhook")
   );
 
@@ -209,7 +286,51 @@
     }
   }
 
+  // Running containers that match a template and aren't on the board yet.
+  type Suggestion = { name: string; port?: number; tpl: WidgetTemplate };
+  let suggestions = $state<Suggestion[]>([]);
+
+  async function loadSuggestions() {
+    try {
+      const list = await api<Array<{ name: string; image: string; port?: number }>>("/api/admin/discovery/containers");
+      const items = groups.flatMap((g) => g.items || []);
+      const usedContainers = new Set(items.map((it) => it.container).filter(Boolean));
+      const usedTypes = new Set(items.map((it) => it.widget?.type).filter(Boolean));
+      suggestions = list
+        .flatMap((c) => {
+          const tpl = WIDGET_TEMPLATES.find((t) => t.id === templateIdForImage(c.image));
+          return tpl && !usedContainers.has(c.name) && !usedTypes.has(tpl.widgetType) ? [{ name: c.name, port: c.port, tpl }] : [];
+        })
+        .slice(0, 4);
+    } catch {
+      suggestions = [];
+    }
+  }
+
+  function applySuggestion(s: Suggestion) {
+    applyTemplate(s.tpl);
+    containerName = s.name;
+    if (s.port) {
+      const url = `http://${window.location.hostname}:${s.port}`;
+      widgetURL = url;
+      href = url;
+    }
+  }
+
+  const hasSavedSecret = Boolean(initIt?.widget?.has_secrets);
+  // Typing a credential stores a new one; leaving it empty keeps what is saved.
+  function syncSecretMode() {
+    secretMode = newSecretValue.trim() || basicUsername.trim() ? "new" : hasSavedSecret ? "keep" : "none";
+  }
+
+  const canTest = $derived(
+    Boolean(widgetType) &&
+      !["server-stats", "docker-containers", "calendar", "search", "iframe"].includes(widgetType) &&
+      !(widgetType === "action" && actionMode === "webhook")
+  );
+
   onMount(() => {
+    if (!isEditing) loadSuggestions();
     loadSecretsList();
     if (widgetType === "home-assistant") {
       loadHAEntities();
@@ -239,6 +360,7 @@
     newSecretValue = "";
 
     const opts = tpl.defaultOptions || {};
+    confirmAction = false;
     if (tpl.widgetType === "home-assistant") {
       haEntityID = String(opts.entity_id || "light.living_room");
       haTapAction = String(opts.tap_action || "toggle");
@@ -247,6 +369,7 @@
       actionMode = String(opts.mode || "webhook") === "wol" ? "wol" : "webhook";
       actionLabel = String(opts.label || "Trigger");
       actionMethod = String(opts.method || "POST");
+      confirmAction = actionMode === "webhook";
       wolMAC = String(opts.mac || "");
       wolBroadcast = String(opts.broadcast || "255.255.255.255");
       wolPort = Number(opts.port || 9);
@@ -254,8 +377,11 @@
       wolStatusPort = Number(opts.status_port || 0);
     } else if (tpl.widgetType === "beszel") {
       beszelSystem = String(opts.system || "");
-    } else if (tpl.widgetType === "proxmox") {
+    } else if (tpl.widgetType === "proxmox" || tpl.widgetType === "unifi" || tpl.widgetType === "opnsense") {
       proxmoxInsecureTLS = Boolean(opts.insecure_tls);
+      if (tpl.widgetType === "unifi") {
+        unifiSite = String(opts.site || "default");
+      }
     } else if (tpl.widgetType === "tailscale") {
       tailscaleTailnet = String(opts.tailnet || "-");
     } else if (tpl.widgetType === "tabs") {
@@ -280,9 +406,20 @@
       applyMemePreset(String(opts.preset || "xkcd"));
     } else if (tpl.widgetType === "iframe") {
       iframeHeight = Number(opts.height_px || 260);
+    } else if (tpl.widgetType === "http-json") {
+      httpMethod = "GET";
+      httpBody = "";
+      httpHeaders = [];
+      httpRecipe = "";
+      httpFields = [
+        { label: "Status", path: "status", unit: "" },
+        { label: "Version", path: "version", unit: "" },
+      ];
+    } else {
+      httpFields = [];
     }
 
-    previewData = tpl.sampleData ? structuredClone(tpl.sampleData) : null;
+    previewData = tpl.sampleData ? clonePlain(tpl.sampleData) : null;
     previewStatus = "sample";
     previewError = "";
     step = "configure";
@@ -302,28 +439,39 @@
     const slugID = itemID || (name.trim() || widgetType || "tile").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
     let widget: WidgetConfig | undefined = undefined;
     if (widgetType) {
-      const options: Record<string, unknown> = {};
+      const options: Record<string, unknown> =
+        widgetType === initIt?.widget?.type ? clonePlain(initOpts) : {};
       if (widgetType === "home-assistant") {
         options.entity_id = haEntityID.trim();
         options.tap_action = haTapAction;
         if (haSecAttr.trim()) options.secondary_attribute = haSecAttr.trim();
+        else delete options.secondary_attribute;
       } else if (widgetType === "action") {
         options.mode = actionMode;
         options.label = actionLabel.trim() || "Trigger";
         if (actionMode === "webhook") {
           options.method = actionMethod;
           if (actionBody.trim()) options.body = actionBody.trim();
+          else delete options.body;
         } else {
           options.mac = wolMAC.trim();
           options.broadcast = wolBroadcast.trim() || "255.255.255.255";
           options.port = wolPort || 9;
           if (wolStatusHost.trim()) options.status_host = wolStatusHost.trim();
+          else delete options.status_host;
           if (wolStatusPort > 0) options.status_port = wolStatusPort;
+          else delete options.status_port;
         }
       } else if (widgetType === "beszel") {
         if (beszelSystem.trim()) options.system = beszelSystem.trim();
-      } else if (widgetType === "proxmox") {
+        else delete options.system;
+      } else if (widgetType === "proxmox" || widgetType === "opnsense") {
         if (proxmoxInsecureTLS) options.insecure_tls = true;
+        else delete options.insecure_tls;
+      } else if (widgetType === "unifi") {
+        options.site = unifiSite.trim() || "default";
+        if (proxmoxInsecureTLS) options.insecure_tls = true;
+        else delete options.insecure_tls;
       } else if (widgetType === "tailscale") {
         options.tailnet = tailscaleTailnet.trim() || "-";
       } else if (widgetType === "prometheus") {
@@ -341,27 +489,61 @@
         options.label = calLabel.trim() || "Today";
       } else if (widgetType === "iframe") {
         options.height_px = iframeHeight || 260;
-      } else if (widgetType === "meme" && memePreset) {
-        options.preset = memePreset;
+      } else if (widgetType === "meme") {
+        if (memePreset) options.preset = memePreset;
+        else delete options.preset;
+      }
+
+      const cleanedFields = httpFields
+        .map((f) => ({
+          label: f.label.trim(),
+          path: f.path.trim(),
+          ...(f.unit?.trim() ? { unit: f.unit.trim() } : {}),
+          ...(f.format?.trim() ? { format: f.format.trim() } : {}),
+        }))
+        .filter((f) => f.label && f.path);
+
+      const cleanedHeaders: Record<string, string> = {};
+      if (widgetType === "http-json") {
+        for (const h of httpHeaders) {
+          if (h.key.trim() && h.value.trim()) {
+            cleanedHeaders[h.key.trim()] = h.value.trim();
+          }
+        }
       }
 
       widget = {
         type: widgetType,
         url: widgetURL.trim() || undefined,
+        socket: widgetType === "moorage" ? (widgetSocket.trim() || undefined) : (widgetType === initIt?.widget?.type ? initIt?.widget?.socket : undefined),
         refresh: widgetRefresh.trim() || undefined,
         ...(widgetType === "action" ? { method: actionMethod } : {}),
+        ...(widgetType === "http-json"
+          ? {
+              method: httpMethod !== "GET" ? httpMethod : undefined,
+              body: httpMethod === "POST" && httpBody.trim() ? httpBody.trim() : undefined,
+              headers: Object.keys(cleanedHeaders).length > 0 ? cleanedHeaders : undefined,
+            }
+          : {}),
+        ...(widgetType === "http-json" && cleanedFields.length > 0
+          ? { fields: cleanedFields }
+          : widgetType !== "http-json" && widgetType === initIt?.widget?.type && initIt?.widget?.fields?.length
+            ? { fields: initIt.widget.fields }
+            : {}),
         ...(widgetType === "tabs"
           ? {
               tabs: tabsList
                 .filter((t) => t.widget?.type)
-                .map((t) => ({
-                  label: t.label.trim() || t.widget.type,
-                  widget: {
-                    type: t.widget.type,
-                    url: t.widget.url?.trim() || undefined,
-                    options: t.widget.options,
-                  },
-                })),
+                .map((t) => {
+                  const sub = clonePlain(t.widget);
+                  const trimmedURL = sub.url?.trim();
+                  if (trimmedURL) sub.url = trimmedURL;
+                  else delete sub.url;
+                  return {
+                    label: t.label.trim() || sub.type,
+                    widget: sub,
+                  };
+                }),
             }
           : {}),
         ...(widgetType === "meme"
@@ -394,7 +576,7 @@
         } else if (secretMode === "none" && isEditing) {
           widget.clear_secrets = [secretTargetField, "username", "password", "token", "api_key"];
         }
-        if ((widgetType === "adguard" || widgetType === "beszel") && basicUsername.trim()) {
+        if (needsUsernameUI && basicUsername.trim()) {
           const userK = (newSecretKeyName.trim() || `${slugID}_user`).replace(/[^a-z0-9_]/gi, "_") + "_user";
           widget.username = `\${secret:${userK}}`;
         }
@@ -431,6 +613,7 @@
       return true;
     }
     if (widgetType === "tabs") return tabsList.length > 0;
+    if (widgetType === "moorage") return Boolean(widgetSocket.trim()) || /^https?:\/\/[^/\s]+/.test(widgetURL.trim());
     if (widgetType === "tailscale") return secretMode !== "none";
     if (widgetType === "home-assistant") return haEntityID.trim().length > 2;
     if (widgetType === "releases") return releasesRepo.trim().includes("/");
@@ -462,7 +645,7 @@
         } else if (secretMode === "existing" && selectedSecretKey) {
           (draft.widget as unknown as Record<string, string>)[secretTargetField] = `\${secret:${selectedSecretKey}}`;
         }
-        if ((widgetType === "adguard" || widgetType === "beszel") && basicUsername.trim()) {
+        if (needsUsernameUI && basicUsername.trim()) {
           ephemeral._preview_user = basicUsername.trim();
           draft.widget.username = "${secret:_preview_user}";
         }
@@ -477,7 +660,7 @@
         previewStatus = "offline";
       } else if (res.data) {
         previewData = res.data;
-        previewStatus = "live";
+        previewStatus = widgetType === "action" && actionMode === "webhook" ? "not-executed" : "live";
         previewLatencyMs = Math.round(performance.now() - t0);
       }
     } catch (e) {
@@ -498,12 +681,17 @@
       weatherLoc, weatherLat, weatherLon, releasesRepo, memeSource, memeCadence,
       memeSubreddits, memeAllowNSFW, secretMode, selectedSecretKey, newSecretValue,
       basicUsername, actionMode, actionLabel, wolStatusHost, wolStatusPort,
-      beszelSystem, proxmoxInsecureTLS, tailscaleTailnet, tabsList,
+      beszelSystem, proxmoxInsecureTLS, tailscaleTailnet, unifiSite, widgetSocket,
+      httpMethod, httpBody, httpHeaders, httpFields, tabsList,
       searchEngine, searchPlaceholder, calLabel, iframeHeight,
     ];
     void _deps;
     const timer = setTimeout(() => {
-      if (hasValidPreviewTarget()) {
+      if (widgetType === "action" && actionMode === "webhook") {
+        previewData = sampleDataForWidget(untrack(() => buildDraftItem(false)));
+        previewStatus = "not-executed";
+        previewError = "";
+      } else if (hasValidPreviewTarget()) {
         runLivePreview();
       } else {
         previewData = sampleDataForWidget(untrack(() => buildDraftItem(false)));
@@ -532,7 +720,7 @@
         });
         newSecretKeyName = cleanKey;
       }
-      if ((widgetType === "adguard" || widgetType === "beszel") && secretMode === "new" && basicUsername.trim()) {
+      if (needsSecretUI && needsUsernameUI && basicUsername.trim()) {
         const cleanUserKey = ((newSecretKeyName.trim() || `${slugID}_user`).replace(/[^a-z0-9_]/gi, "_")) + "_user";
         await api("/api/admin/secrets", {
           method: "POST",
@@ -560,38 +748,73 @@
   const previewItem = $derived(buildDraftItem(false));
 </script>
 
+{#snippet tplIcon(tpl: WidgetTemplate)}
+  <span class="tpl-ic" style={failedTplIcons[tpl.id] && tpl.iconColor ? `color:${tpl.iconColor};` : ""}>
+    {#if failedTplIcons[tpl.id]}
+      <span class="tpl-ic-fallback mono">{tplInitials(tpl.name)}</span>
+    {:else}
+      <img src={`/api/icons/${encodeURIComponent(tpl.icon)}`} alt="" width="24" height="24" loading="lazy" onerror={() => (failedTplIcons[tpl.id] = true)} />
+    {/if}
+  </span>
+{/snippet}
+
 <div class="studio-backdrop" role="dialog" aria-modal="true" aria-label={isEditing ? "Edit Widget" : "Add Widget"}>
   <div class="card studio-shell" class:gallery-size={step === "gallery"}>
     <header class="studio-head">
       <div style="display:flex;align-items:center;gap:10px;">
         {#if step === "configure"}
-          <button type="button" class="btn btn-ghost" onclick={() => (step = "gallery")}>← Templates</button>
+          <button type="button" class="btn btn-ghost" onclick={() => (step = "gallery")}>‹ Back</button>
         {/if}
         <div>
           <h3>
             {#if step === "gallery"}
-              Choose Service or Widget Template
+              Add to board
             {:else if isEditing}
               Edit Tile · {name || existingItem?.name}
             {:else}
-              Configure · {name || widgetType || "Service Link"}
+              Connect {name || widgetType || "a link"}
             {/if}
           </h3>
         </div>
       </div>
-      <button type="button" class="btn btn-ghost" onclick={onClose}>Close</button>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <a
+          class="btn btn-ghost"
+          href={step === "configure" ? widgetDocURL(widgetType) : WIDGET_UI_DOCS_BASE}
+          target="_blank"
+          rel="noopener noreferrer"
+          title={step === "configure" ? "Open documentation for this widget on GitHub" : "Open full Widget Studio documentation on GitHub"}
+        >
+          Docs ↗
+        </a>
+        <button type="button" class="btn btn-ghost" onclick={onClose}>Close</button>
+      </div>
     </header>
 
     {#if step === "gallery"}
       <div class="gallery-body">
         <div class="gallery-filters">
-          <input class="input g-search" bind:value={searchQuery} placeholder="Search templates (e.g. pi-hole, home assistant, wol, meme...)" />
+          <!-- svelte-ignore a11y_autofocus -->
+          <input class="input g-search" bind:value={searchQuery} autofocus placeholder="What do you want to add? e.g. sonarr, dns, photos" aria-label="Find a service or widget" />
+          {#if suggestions.length > 0 && !searchQuery.trim()}
+            <div class="found">
+              <h4>Found on your network</h4>
+              {#each suggestions as s}
+                <button type="button" class="tpl-row" onclick={() => applySuggestion(s)}>
+                  {@render tplIcon(s.tpl)}
+                  <span class="tpl-text"><strong>{s.tpl.name}</strong><small>Container “{s.name}”{s.port ? ` · port ${s.port}` : ""}</small></span>
+                  <span class="tpl-add">Add</span>
+                </button>
+              {/each}
+            </div>
+          {/if}
           <div class="cat-pills">
             {#each TEMPLATE_CATEGORIES as cat}
               <button
                 type="button"
                 class="btn btn-ghost"
                 class:active={catFilter === cat.id}
+                aria-pressed={catFilter === cat.id}
                 onclick={() => (catFilter = cat.id)}
               >{cat.label}</button>
             {/each}
@@ -600,16 +823,12 @@
 
         <div class="tpl-grid">
           {#each filteredTemplates as tpl}
-            <button type="button" class="card tpl-card" onclick={() => applyTemplate(tpl)}>
-              <div class="tpl-top">
-                <span class="tpl-ic">
-                  <img src={`/api/icons/${encodeURIComponent(tpl.icon)}`} alt="" width="24" height="24" loading="lazy" />
-                </span>
-                <span class="mono tpl-size">{tpl.w}×{tpl.h}</span>
-              </div>
-              <strong>{tpl.name}</strong>
-              <small>{tpl.description}</small>
+            <button type="button" class="tpl-row" onclick={() => applyTemplate(tpl)}>
+              {@render tplIcon(tpl)}
+              <span class="tpl-text"><strong>{tpl.name}</strong><small>{tpl.description}</small></span>
             </button>
+          {:else}
+            <p class="hint">Nothing matches. “Custom JSON / API Widget” works with any service that has an API.</p>
           {/each}
         </div>
       </div>
@@ -627,6 +846,8 @@
               >
                 {#if previewStatus === "loading"}
                   Checking...
+                {:else if previewStatus === "not-executed"}
+                  Not executed
                 {:else if previewStatus === "live"}
                   Live{previewLatencyMs !== null ? ` (${previewLatencyMs} ms)` : ""}
                 {:else if previewStatus === "offline"}
@@ -659,24 +880,22 @@
 
           <div class="preview-controls">
             <div class="ctrl-group">
-              <span class="lbl-caps">Width (board {boardCols} cols)</span>
+              <span class="lbl-caps">Width</span>
               <div class="seg-row">
-                {#each [...new Set([2, 3, 4, 6, 8, boardCols].filter((v) => v <= boardCols))] as sz}
-                  <button type="button" class="seg-btn" class:active={w === sz} onclick={() => (w = sz)}>
-                    {sz === boardCols ? `Full · ${sz}` : sz}
-                  </button>
+                {#each sizeOptions(boardCols) as o}
+                  <button type="button" class="seg-btn" class:active={w === o.w} aria-pressed={w === o.w} onclick={() => (w = o.w)}>{o.label}</button>
                 {/each}
               </div>
             </div>
 
             <div class="ctrl-group">
-              <span class="lbl-caps">Height & Style</span>
+              <span class="lbl-caps">Height & style</span>
               <div class="seg-row">
                 {#each [1, 2, 3] as hv}
-                  <button type="button" class="seg-btn" class:active={h === hv} onclick={() => (h = hv)}>{hv}r</button>
+                  <button type="button" class="seg-btn" class:active={h === hv} aria-pressed={h === hv} onclick={() => (h = hv)}>{hv === 1 ? "1 row" : `${hv} rows`}</button>
                 {/each}
                 <button type="button" class="seg-btn" class:active={styleMode === "card"} onclick={() => (styleMode = "card")}>Card</button>
-                <button type="button" class="seg-btn" class:active={styleMode === "button"} onclick={() => (styleMode = "button")}>HA Button</button>
+                <button type="button" class="seg-btn" class:active={styleMode === "button"} onclick={() => (styleMode = "button")}>Button</button>
               </div>
             </div>
 
@@ -787,6 +1006,7 @@
                   <label><input type="checkbox" bind:checked={allowViewers} /> Allow non-editor viewers to click</label>
                   <label><input type="checkbox" bind:checked={confirmAction} /> Ask confirmation first</label>
                 </div>
+                <p class="hint">When enabled, viewers with read access can trigger this entity; otherwise only editors/admins can run actions. Confirmation shows a prompt first.</p>
                 {#if confirmAction}
                   <label class="f">
                     <span>Confirmation prompt text</span>
@@ -857,6 +1077,7 @@
                   <label><input type="checkbox" bind:checked={allowViewers} /> Allow viewers to trigger</label>
                   <label><input type="checkbox" bind:checked={confirmAction} /> Ask confirmation before running</label>
                 </div>
+                <p class="hint">Allow viewers lets read-only users (or anonymous visitors in edit-only mode) trigger this button. Confirmation prompts before sending.</p>
                 {#if confirmAction}
                   <label class="f">
                     <span>Confirmation message</span>
@@ -886,28 +1107,17 @@
                 </label>
                 <p class="hint">Note: Apps sending <code>X-Frame-Options: DENY</code> block framing; Deck keeps a one-click "Open ↗" link on the card.</p>
               {:else if widgetType === "meme"}
-                <label class="f">
-                  <span>Verified Source Preset</span>
-                  <select class="input" value={memePreset} onchange={(e) => applyMemePreset((e.currentTarget as HTMLSelectElement).value)}>
-                    <option value="">Custom / Manual</option>
-                    {#each MEME_PRESETS as mp}
-                      <option value={mp.id}>{mp.label}</option>
-                    {/each}
-                  </select>
-                </label>
-                {#if memePreset}
-                  <p class="hint">{MEME_PRESETS.find((p) => p.id === memePreset)?.description}</p>
-                {/if}
                 <div class="row-2">
                   <label class="f">
-                    <span>Engine Source</span>
-                    <select class="input" bind:value={memeSource}>
-                      <option value="xkcd">XKCD</option>
-                      <option value="meme-api">Meme-API</option>
-                      <option value="lemmy">Lemmy</option>
-                      <option value="rss">RSS Feed</option>
-                      <option value="json">JSON Endpoint</option>
-                      <option value="local">Local Folder (/data/memes/)</option>
+                    <span>Meme Source</span>
+                    <select
+                      class="input"
+                      value={memePreset || MEME_PRESETS.find((p) => p.source === memeSource)?.id || ""}
+                      onchange={(e) => applyMemePreset((e.currentTarget as HTMLSelectElement).value)}
+                    >
+                      {#each MEME_PRESETS as mp}
+                        <option value={mp.id}>{mp.label}</option>
+                      {/each}
                     </select>
                   </label>
                   <label class="f">
@@ -919,6 +1129,9 @@
                     </select>
                   </label>
                 </div>
+                {#if memePreset}
+                  <p class="hint">{MEME_PRESETS.find((p) => p.id === memePreset)?.description}</p>
+                {/if}
                 {#if memeSource === "meme-api"}
                   <label class="f"><span>Subreddits (comma-separated)</span><input class="input" bind:value={memeSubreddits} placeholder="ProgrammerHumor, homelabmemes" /></label>
                 {:else if memeSource === "lemmy" || memeSource === "rss" || memeSource === "json"}
@@ -984,10 +1197,35 @@
                         <option value="adguard">AdGuard Home</option>
                         <option value="prometheus">Prometheus</option>
                         <option value="home-assistant">Home Assistant</option>
+                        <option value="action">Action (Webhook / WoL)</option>
+                        <option value="moorage">Moorage</option>
+                        <option value="sonarr">Sonarr</option>
+                        <option value="radarr">Radarr</option>
+                        <option value="jellyfin">Jellyfin</option>
+                        <option value="plex">Plex</option>
+                        <option value="uptimekuma">Uptime Kuma</option>
                         <option value="rss">RSS</option>
                         <option value="releases">Releases</option>
                         <option value="weather">Weather</option>
+                        <option value="immich">Immich</option>
+                        <option value="paperless">Paperless-ngx</option>
+                        <option value="nextcloud">Nextcloud</option>
+                        <option value="gitea">Gitea / Forgejo</option>
+                        <option value="traefik">Traefik</option>
+                        <option value="npm">Nginx Proxy Manager</option>
+                        <option value="unifi">UniFi Network</option>
+                        <option value="opnsense">OPNsense</option>
+                        <option value="wg-easy">WireGuard (wg-easy)</option>
+                        <option value="prowlarr">Prowlarr</option>
+                        <option value="bazarr">Bazarr</option>
+                        <option value="overseerr">Overseerr / Jellyseerr</option>
+                        <option value="tautulli">Tautulli</option>
+                        <option value="qbittorrent">qBittorrent</option>
+                        <option value="sabnzbd">SABnzbd</option>
                         <option value="http-json">HTTP JSON</option>
+                        {#if tb.widget.type && !["server-stats","docker-containers","ping","beszel","proxmox","tailscale","speedtest-tracker","pihole","adguard","prometheus","home-assistant","action","moorage","sonarr","radarr","jellyfin","plex","uptimekuma","rss","releases","weather","immich","paperless","nextcloud","gitea","forgejo","traefik","npm","nginx-proxy-manager","unifi","opnsense","wg-easy","prowlarr","bazarr","overseerr","jellyseerr","tautulli","qbittorrent","sabnzbd","http-json"].includes(tb.widget.type)}
+                          <option value={tb.widget.type}>{tb.widget.type}</option>
+                        {/if}
                       </select>
                       {#if !["server-stats", "docker-containers"].includes(tb.widget.type)}
                         <input
@@ -1010,50 +1248,188 @@
                   {/each}
                 </div>
               {:else}
-                <!-- Declarative homelab widgets: pihole, adguard, sonarr, radarr, jellyfin, plex, uptimekuma, moorage, prometheus, speedtest-tracker, http-json -->
+                <!-- Declarative homelab widgets -->
                 <label class="f">
-                  <span>Service API Base URL</span>
-                  <input class="input" bind:value={widgetURL} placeholder="http://10.0.0.2:8080" required />
+                  <span>{widgetType === "moorage" ? "Moorage HTTP URL (optional when using socket)" : "Service API Base URL"}</span>
+                  <input class="input" bind:value={widgetURL} placeholder="http://10.0.0.2:8080" required={widgetType !== "moorage"} />
                 </label>
-                {#if widgetType === "prometheus"}
+                {#if widgetType === "moorage"}
+                  <label class="f">
+                    <span>Read-Only Widget Socket Path (optional — uses MOORAGE_WIDGET_SOCKET if empty)</span>
+                    <input class="input mono" bind:value={widgetSocket} placeholder="/run/moorage/widget.sock" />
+                  </label>
+                  <p class="hint">Use Moorage's dedicated read-only <code class="mono">MOORAGE_WIDGET_SOCKET</code> (never the admin CLI <code class="mono">moorage.sock</code>), or HTTP URL + widget token.</p>
+                {:else if widgetType === "prometheus"}
                   <label class="f">
                     <span>PromQL Query</span>
                     <input class="input mono" bind:value={promQuery} placeholder="up" />
                   </label>
+                {:else if widgetType === "unifi"}
+                  <label class="f">
+                    <span>UniFi Site</span>
+                    <input class="input mono" bind:value={unifiSite} placeholder="default" />
+                  </label>
+                  <label class="check-single">
+                    <input type="checkbox" bind:checked={proxmoxInsecureTLS} />
+                    Allow self-signed UniFi TLS certificate
+                  </label>
+                {:else if widgetType === "opnsense"}
+                  <label class="check-single">
+                    <input type="checkbox" bind:checked={proxmoxInsecureTLS} />
+                    Allow self-signed OPNsense TLS certificate
+                  </label>
+                  <p class="hint">Enter OPNsense API Key as Username and API Secret as Password below.</p>
+                {:else if widgetType === "http-json"}
+                  <div class="row-2">
+                    <label class="f">
+                      <span>Curated Recipe (optional)</span>
+                      <select class="input" value={httpRecipe} onchange={(e) => applyHTTPJSONRecipe((e.currentTarget as HTMLSelectElement).value)}>
+                        <option value="">Custom HTTP JSON</option>
+                        {#each HTTP_JSON_RECIPES as rec}
+                          <option value={rec.id}>{rec.label}</option>
+                        {/each}
+                      </select>
+                    </label>
+                    <label class="f">
+                      <span>HTTP Method</span>
+                      <select class="input" bind:value={httpMethod}>
+                        <option value="GET">GET</option>
+                        <option value="POST">POST</option>
+                      </select>
+                    </label>
+                  </div>
+                  {#if httpRecipe}
+                    <p class="hint">{HTTP_JSON_RECIPES.find((r) => r.id === httpRecipe)?.description}</p>
+                  {/if}
+                  {#if httpMethod === "POST"}
+                    <label class="f">
+                      <span>JSON Request Body (supports ${`{secret:key}`} / ${`{ENV}`})</span>
+                      <textarea class="input mono" style="height:64px;padding:8px;" bind:value={httpBody} placeholder={`{"query": "..."}`}></textarea>
+                    </label>
+                  {/if}
+                  <div class="tabs-builder">
+                    <div style="display:flex;justify-content:space-between;align-items:center;">
+                      <span class="lbl-caps">Custom Request Headers (use ${`{secret:key}`} for credentials)</span>
+                      <button
+                        type="button"
+                        class="btn btn-secondary"
+                        onclick={() => (httpHeaders = [...httpHeaders, { key: "", value: "" }])}
+                      >
+                        + Add Header
+                      </button>
+                    </div>
+                    {#each httpHeaders as hh, hIdx}
+                      <div class="tab-item-row">
+                        <input class="input mono" bind:value={hh.key} placeholder="Header (e.g. X-Api-Key)" />
+                        <input class="input mono" bind:value={hh.value} placeholder="${`{secret:my_key}`} or value" />
+                        <button
+                          type="button"
+                          class="btn btn-ghost"
+                          onclick={() => (httpHeaders = httpHeaders.filter((_, i) => i !== hIdx))}
+                          title="Remove header"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    {/each}
+                  </div>
+                  <div class="tabs-builder">
+                    <div style="display:flex;justify-content:space-between;align-items:center;">
+                      <span class="lbl-caps">Visual GJSON Field Mapper</span>
+                      <button
+                        type="button"
+                        class="btn btn-secondary"
+                        onclick={() => (httpFields = [...httpFields, { label: "", path: "", unit: "", format: "" }])}
+                      >
+                        + Add Field
+                      </button>
+                    </div>
+                    {#each httpFields as hf, fIdx}
+                      <div class="tab-item-row">
+                        <input class="input" bind:value={hf.label} placeholder="Label (e.g. Queue)" />
+                        <input class="input mono" bind:value={hf.path} placeholder="GJSON path (e.g. data.count)" />
+                        <input class="input mono" style="max-width:68px;" bind:value={hf.unit} placeholder="Unit" />
+                        <select class="input" style="max-width:96px;" bind:value={hf.format}>
+                          <option value="">Raw</option>
+                          <option value="bytes">Bytes</option>
+                          <option value="percent">Percent</option>
+                          <option value="number">Number</option>
+                        </select>
+                        <button
+                          type="button"
+                          class="btn btn-ghost"
+                          onclick={() => (httpFields = httpFields.filter((_, i) => i !== fIdx))}
+                          title="Remove field"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    {:else}
+                      <p class="hint">Add JSON path fields to display values cleanly, or pick a recipe above.</p>
+                    {/each}
+                  </div>
                 {/if}
               {/if}
 
               {#if needsSecretUI}
                 <div class="secret-box">
-                  <span class="lbl-caps">API Key / Credential (stored in secrets.yaml)</span>
-                  <div class="secret-modes">
-                    {#if initIt?.widget?.has_secrets}
-                      <label><input type="radio" bind:group={secretMode} value="keep" /> Keep current</label>
+                  <div class="row-2">
+                    {#if needsUsernameUI}
+                      <label class="f">
+                        <span>{widgetType === "beszel" || widgetType === "npm" ? "Login email" : widgetType === "opnsense" ? "API key" : "Username (not needed with a token)"}</span>
+                        <input class="input" bind:value={basicUsername} oninput={syncSecretMode} autocomplete="off" />
+                      </label>
                     {/if}
-                    <label><input type="radio" bind:group={secretMode} value="existing" /> Pick from secrets.yaml</label>
-                    <label><input type="radio" bind:group={secretMode} value="new" /> Enter new key</label>
-                    <label><input type="radio" bind:group={secretMode} value="none" /> No auth / Clear</label>
+                    <label class="f">
+                      <span>{secretTargetField === "password" ? (widgetType === "opnsense" ? "API secret" : "Password") : "API key or token"}</span>
+                      <input class="input" type="password" bind:value={newSecretValue} oninput={syncSecretMode} autocomplete="new-password" placeholder={hasSavedSecret ? "Saved. Leave empty to keep it" : "Paste it here"} />
+                    </label>
                   </div>
-
-                  {#if secretMode === "existing"}
-                    <select class="input mono" bind:value={selectedSecretKey}>
-                      <option value="">-- Select key from secrets.yaml --</option>
+                  <p class="hint">{CREDENTIAL_HELP[widgetType] ? `${CREDENTIAL_HELP[widgetType]} ` : ""}Stored on the server in secrets.yaml, never sent to the browser.</p>
+                  <details class="secret-more">
+                    <summary>Use a saved secret{hasSavedSecret ? " or remove the credential" : ""}</summary>
+                    <select
+                      class="input mono"
+                      aria-label="Saved secret"
+                      value={secretMode === "existing" ? selectedSecretKey : ""}
+                      onchange={(e) => {
+                        selectedSecretKey = e.currentTarget.value;
+                        if (selectedSecretKey) secretMode = "existing";
+                        else syncSecretMode();
+                      }}
+                    >
+                      <option value="">Don't use a saved secret</option>
                       {#each secretKeys as sk}
                         <option value={sk}>${`{secret:${sk}}`}</option>
                       {/each}
                     </select>
-                  {:else if secretMode === "new"}
-                    <div class="row-2">
-                      {#if widgetType === "adguard" || widgetType === "beszel"}
-                        <label class="f">
-                          <span>{widgetType === "beszel" ? "Hub Login Email" : "Username"}</span>
-                          <input class="input" bind:value={basicUsername} placeholder={widgetType === "beszel" ? "admin@example.com" : ""} />
-                        </label>
-                      {/if}
-                      <label class="f">
-                        <span>{widgetType === "adguard" || widgetType === "beszel" ? "Password" : "API Key / Token"}</span>
-                        <input class="input" type="password" bind:value={newSecretValue} placeholder="Paste key..." />
+                    {#if hasSavedSecret}
+                      <label class="check-single">
+                        <input type="checkbox" checked={secretMode === "none"} onchange={(e) => (e.currentTarget.checked ? (secretMode = "none") : syncSecretMode())} />
+                        Remove the stored credential
                       </label>
+                    {/if}
+                  </details>
+                </div>
+              {/if}
+
+              {#if canTest}
+                <div class="test-row" aria-live="polite">
+                  <button type="button" class="btn btn-secondary" disabled={previewLoading || !hasValidPreviewTarget()} onclick={runLivePreview}>
+                    {previewLoading ? "Testing…" : "Test connection"}
+                  </button>
+                  {#if previewStatus === "live"}
+                    <span class="test-ok">Connected. The preview shows live data.</span>
+                  {:else if previewStatus === "offline"}
+                    {@const e = describeError(previewError)}
+                    <div class="test-bad">
+                      <strong>{e.title}</strong>
+                      <span>
+                        {secretMode === "keep" && e.title === "Sign-in was rejected"
+                          ? "The test only uses what you type here. Paste the credential again to test it."
+                          : e.hint}
+                      </span>
+                      <details><summary>Technical details</summary><code class="mono">{previewError}</code></details>
                     </div>
                   {/if}
                 </div>
@@ -1106,13 +1482,13 @@
           <footer class="studio-foot">
             <div>
               {#if isEditing && onDelete}
-                <button type="button" class="btn btn-danger" onclick={onDelete}>Remove Tile</button>
+                <button type="button" class="btn btn-danger" onclick={onDelete}>Remove tile</button>
               {/if}
             </div>
             <div style="display:flex;gap:8px;">
               <button type="button" class="btn btn-ghost" onclick={onClose}>Cancel</button>
               <button type="submit" class="btn btn-primary" disabled={saving}>
-                {saving ? "Saving..." : isEditing ? "Apply Changes" : "Add to Board"}
+                {saving ? "Saving..." : isEditing ? "Apply" : "Add to board"}
               </button>
             </div>
           </footer>
@@ -1177,29 +1553,58 @@
   }
   .tpl-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
-    gap: 10px;
+    grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+    gap: 4px;
   }
-  .tpl-card {
-    padding: 14px;
-    border: 1px solid var(--rope);
+  .tpl-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-width: 0;
+    padding: 8px;
+    background: transparent;
+    border: none;
+    border-radius: var(--radius-btn);
     text-align: left;
     cursor: pointer;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    transition: border-color 140ms ease, transform 140ms ease;
   }
-  .tpl-card:hover {
-    border-color: var(--compass);
-    transform: translateY(-1px);
+  .tpl-row:hover {
+    background: var(--rope);
   }
-  .tpl-top {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
+  .tpl-text {
+    min-width: 0;
+    flex: 1;
+  }
+  .tpl-text strong {
+    display: block;
+    font-weight: 500;
+    font-size: 13px;
+  }
+  .tpl-text small {
+    display: block;
+    color: var(--haze);
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tpl-add {
+    font-size: 12px;
+    color: var(--compass-text);
+  }
+  .found {
+    border: 1px solid var(--rope-strong);
+    border-radius: 10px;
+    padding: 6px;
+  }
+  .found h4 {
+    margin: 2px 8px;
+    font-size: 12px;
+    color: var(--haze);
   }
   .tpl-ic {
+    flex-shrink: 0;
     width: 32px;
     height: 32px;
     border-radius: 8px;
@@ -1207,14 +1612,11 @@
     display: grid;
     place-items: center;
   }
-  .tpl-size {
+  .tpl-ic-fallback {
     font-size: 11px;
-    color: var(--haze);
-  }
-  .tpl-card small {
-    color: var(--haze);
-    font-size: 12px;
-    line-height: 1.35;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    color: inherit;
   }
   .studio-split {
     display: grid;
@@ -1397,11 +1799,41 @@
     flex-direction: column;
     gap: 8px;
   }
-  .secret-modes {
+  .secret-more {
+    font-size: 12px;
+  }
+  .secret-more summary {
+    cursor: pointer;
+    color: var(--haze);
+  }
+  .secret-more select {
+    margin: 8px 0;
+  }
+  .test-row {
     display: flex;
     flex-wrap: wrap;
-    gap: 12px;
+    align-items: flex-start;
+    gap: 10px;
     font-size: 12px;
+  }
+  .test-ok {
+    color: var(--afloat);
+    align-self: center;
+  }
+  .test-bad {
+    flex: 1;
+    min-width: 200px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    color: var(--mist);
+  }
+  .test-bad strong {
+    color: var(--adrift-text);
+    font-size: 13px;
+  }
+  .test-bad code {
+    overflow-wrap: anywhere;
   }
   .adv-details {
     font-size: 12px;

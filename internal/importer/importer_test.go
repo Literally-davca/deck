@@ -95,3 +95,76 @@ pages:
 		t.Fatalf("dashy import failed: err=%v rep=%+v", err, dr)
 	}
 }
+
+func TestHomarrIntegrationUnsupportedAndMergeDedup(t *testing.T) {
+	homarrV2 := []byte(`{
+		"apps":[{"id":"app1","name":"Sonarr","url":"https://sonarr.lan","integration":{"type":"sonarr","properties":{"apiKey":"secret-k"}}}],
+		"groups":[{"id":"g1","name":"Downloads"}]
+	}`)
+	res, err := ParseUpload("homarr", "homarr.json", homarrV2)
+	if err != nil {
+		t.Fatalf("ParseUpload: %v", err)
+	}
+	if len(res.Report.Unsupported) == 0 || !strings.Contains(strings.Join(res.Report.Unsupported, ","), "sonarr") {
+		t.Fatalf("expected unsupported integration recorded in report, got %v", res.Report.Unsupported)
+	}
+	for _, g := range res.Config.Groups {
+		if g.Name == "Apps" && len(g.Items) == 0 {
+			t.Fatalf("unexpected empty Apps group created: %+v", res.Config.Groups)
+		}
+	}
+	// Unsafe javascript: href is stripped during finalizeResult.
+	badHomarr := []byte(`{"apps":[{"id":"x1","name":"Evil","url":"javascript:alert(1)"}]}`)
+	badRes, err := ParseUpload("homarr", "homarr.json", badHomarr)
+	if err != nil {
+		t.Fatalf("ParseUpload badHomarr: %v", err)
+	}
+	if badRes.Config.Groups[0].Items[0].Href != "" {
+		t.Fatalf("expected unsafe javascript href stripped, got %q", badRes.Config.Groups[0].Items[0].Href)
+	}
+}
+
+func TestWave3BookmarksFoldersEntitiesAndHeimdall(t *testing.T) {
+	bmHTML := []byte(`<!DOCTYPE NETSCAPE-Bookmark-file-1>
+<DL><p>
+  <DT><H3>Media &amp; TV</H3>
+  <DL><p>
+    <DT><A HREF="https://plex.lan/?a=1&amp;b=2">Plex &amp; Movies</A>
+  </DL><p>
+  <DT><H3>Infra</H3>
+  <DL><p>
+    <DT><A HREF="https://pve.lan">Proxmox</A>
+  </DL><p>
+</DL>`)
+	res, err := ParseUpload("bookmarks", "bookmarks.html", bmHTML)
+	if err != nil {
+		t.Fatalf("ParseUpload bookmarks: %v", err)
+	}
+	if len(res.Config.Groups) != 2 || res.Config.Groups[0].Name != "Media & TV" || res.Config.Groups[1].Name != "Infra" {
+		t.Fatalf("expected 2 folder groups preserving entities, got %+v", res.Config.Groups)
+	}
+	if res.Config.Groups[0].Items[0].Name != "Plex & Movies" || res.Config.Groups[0].Items[0].Href != "https://plex.lan/?a=1&b=2" {
+		t.Fatalf("expected HTML entities unescaped, got %+v", res.Config.Groups[0].Items[0])
+	}
+}
+
+func TestBookmarksImportLargeFileNoSilentTruncation(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<DL><p>\n<DT><H3>Big Folder</H3>\n<DL><p>\n")
+	for i := 0; i < 3000; i++ {
+		b.WriteString(`<DT><A HREF="https://example.lan/item">Item</A>` + "\n")
+	}
+	b.WriteString("</DL><p>\n</DL>\n")
+
+	res, err := ParseUpload("bookmarks", "bookmarks.html", []byte(b.String()))
+	if err != nil {
+		t.Fatalf("ParseUpload large bookmarks: %v", err)
+	}
+	total := 0
+	for _, g := range res.Config.Groups {
+		total += len(g.Items)
+	}
+	if total != 3000 {
+		t.Fatalf("expected all 3000 bookmarks imported without silent truncation, got %d", total)
+	}
+}

@@ -32,6 +32,7 @@ type ContainerInfo struct {
 	CPUPercent float64           `json:"cpu_percent,omitempty"`
 	RAMMB      float64           `json:"ram_mb,omitempty"`
 	Labels     map[string]string `json:"-"`
+	Port       int               `json:"-"` // lowest published TCP port that could serve a web UI
 }
 
 // DiscoveredService holds a service tile extracted from container labels.
@@ -47,9 +48,23 @@ type dockerRawContainer struct {
 	State  string            `json:"State"`
 	Status string            `json:"Status"`
 	Labels map[string]string `json:"Labels"`
+	Ports  []struct {
+		PublicPort int    `json:"PublicPort"`
+		Type       string `json:"Type"`
+	} `json:"Ports"`
 }
 
-// CollectContainers queries configured Docker/Podman targets strictly read-only.
+type dockerStatsCacheEntry struct {
+	fetchedAt time.Time
+	items     []ContainerInfo
+}
+
+var (
+	dockerCacheMu sync.Mutex
+	dockerCache   = map[string]dockerStatsCacheEntry{}
+)
+
+// CollectContainers queries configured Docker/Podman targets strictly read-only (with 15s cache).
 func CollectContainers(ctx context.Context, cfg *config.DeckConfig, secrets *config.Secrets) ([]ContainerInfo, error) {
 	if cfg == nil || len(cfg.Discovery.Docker) == 0 {
 		return nil, nil
@@ -57,13 +72,24 @@ func CollectContainers(ctx context.Context, cfg *config.DeckConfig, secrets *con
 	var all []ContainerInfo
 	var firstErr error
 	for _, src := range cfg.Discovery.Docker {
-		list, err := queryDockerContainers(ctx, src, secrets)
+		cacheKey := fmt.Sprintf("%s|%s|%s|%v|%v", src.Name, src.Socket, src.Host, src.ShowStopped, src.IncludeStats)
+		dockerCacheMu.Lock()
+		entry, ok := dockerCache[cacheKey]
+		dockerCacheMu.Unlock()
+		if ok && time.Since(entry.fetchedAt) < discoveryCacheTTL {
+			all = append(all, entry.items...)
+			continue
+		}
+		list, err := queryDockerContainers(ctx, src, secrets, src.IncludeStats)
 		if err != nil {
 			if firstErr == nil {
-				firstErr = err
+				firstErr = errors.New(SanitizeDiscoveryError(err))
 			}
 			continue
 		}
+		dockerCacheMu.Lock()
+		dockerCache[cacheKey] = dockerStatsCacheEntry{fetchedAt: time.Now(), items: append([]ContainerInfo(nil), list...)}
+		dockerCacheMu.Unlock()
 		all = append(all, list...)
 	}
 	if len(all) == 0 && firstErr != nil {
@@ -72,44 +98,68 @@ func CollectContainers(ctx context.Context, cfg *config.DeckConfig, secrets *con
 	return all, nil
 }
 
-// DiscoverGroups converts container labels (deck.*, homepage.*, glance.*, traefik.*) into Deck groups,
-// merging cleanly with deck.yaml where explicit YAML entries override discovered services by id or container.
+func dockerDiscoveryCacheKey(sources []config.DockerSourceConfig) string {
+	var b strings.Builder
+	b.WriteString("docker:")
+	for _, s := range sources {
+		b.WriteString(s.Name)
+		b.WriteByte('|')
+		b.WriteString(s.Socket)
+		b.WriteByte('|')
+		b.WriteString(s.Host)
+		b.WriteByte('|')
+		b.WriteString(strconv.FormatBool(s.ShowStopped))
+		b.WriteByte('|')
+		b.WriteString(strconv.FormatBool(s.AllowWidgetLabels))
+		b.WriteByte('|')
+		b.WriteString(strings.Join(s.Namespaces, ","))
+		b.WriteByte(';')
+	}
+	return b.String()
+}
+
+// DiscoverGroups converts container labels (deck.*, homepage.*, glance.*, traefik.*) into Deck groups
+// using singleflight + 15s SWR cache without blocking on per-container Docker stats calls.
 func DiscoverGroups(ctx context.Context, cfg *config.DeckConfig, secrets *config.Secrets) ([]config.GroupConfig, string) {
 	if cfg == nil || len(cfg.Discovery.Docker) == 0 {
 		return nil, ""
 	}
-	var errs []string
-	grouped := map[string][]config.ItemConfig{}
-	var groupOrder []string
+	key := dockerDiscoveryCacheKey(cfg.Discovery.Docker)
+	sources := append([]config.DockerSourceConfig(nil), cfg.Discovery.Docker...)
+	return fetchGroupsCached(ctx, key, "docker", 4*time.Second, func(bgCtx context.Context) ([]config.GroupConfig, string) {
+		var errs []string
+		grouped := map[string][]config.ItemConfig{}
+		var groupOrder []string
 
-	for _, src := range cfg.Discovery.Docker {
-		containers, err := queryDockerContainers(ctx, src, secrets)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", fallbackName(src.Name), err))
-			continue
-		}
-		for _, c := range containers {
-			svc, ok := parseContainerLabels(c, src.Namespaces)
-			if !ok {
+		for _, src := range sources {
+			containers, err := queryDockerContainers(bgCtx, src, secrets, false)
+			if err != nil {
+				errs = append(errs, fmt.Sprintf("%s: %s", fallbackName(src.Name), SanitizeDiscoveryError(err)))
 				continue
 			}
-			svc.Item.Discovered = true
-			if _, seen := grouped[svc.Group]; !seen {
-				groupOrder = append(groupOrder, svc.Group)
+			for _, c := range containers {
+				svc, ok := parseContainerLabels(c, src.Namespaces, src.AllowWidgetLabels)
+				if !ok {
+					continue
+				}
+				svc.Item.Discovered = true
+				if _, seen := grouped[svc.Group]; !seen {
+					groupOrder = append(groupOrder, svc.Group)
+				}
+				grouped[svc.Group] = append(grouped[svc.Group], svc.Item)
 			}
-			grouped[svc.Group] = append(grouped[svc.Group], svc.Item)
 		}
-	}
 
-	sort.Strings(groupOrder)
-	out := make([]config.GroupConfig, 0, len(groupOrder))
-	for _, g := range groupOrder {
-		out = append(out, config.GroupConfig{
-			Name:  g,
-			Items: grouped[g],
-		})
-	}
-	return out, strings.Join(errs, "; ")
+		sort.Strings(groupOrder)
+		out := make([]config.GroupConfig, 0, len(groupOrder))
+		for _, g := range groupOrder {
+			out = append(out, config.GroupConfig{
+				Name:  g,
+				Items: grouped[g],
+			})
+		}
+		return out, strings.Join(errs, "; ")
+	})
 }
 
 // MergeBoardWithDiscovery appends discovered items onto explicit board groups with YAML winning on id/container collisions.
@@ -153,7 +203,7 @@ func MergeBoardWithDiscovery(explicit []config.GroupConfig, discovered []config.
 	return out
 }
 
-func parseContainerLabels(c ContainerInfo, namespaces []string) (DiscoveredService, bool) {
+func parseContainerLabels(c ContainerInfo, namespaces []string, allowWidgetLabels bool) (DiscoveredService, bool) {
 	l := c.Labels
 	if len(l) == 0 {
 		return DiscoveredService{}, false
@@ -181,7 +231,7 @@ func parseContainerLabels(c ContainerInfo, namespaces []string) (DiscoveredServi
 		svc.Item.Href = l["deck.href"]
 		svc.Item.Icon = l["deck.icon"]
 		svc.Item.Description = l["deck.description"]
-		if wType := l["deck.widget.type"]; wType != "" {
+		if wType := l["deck.widget.type"]; allowWidgetLabels && wType != "" {
 			svc.Item.Widget = &config.WidgetConfig{
 				Type:   wType,
 				URL:    l["deck.widget.url"],
@@ -194,7 +244,7 @@ func parseContainerLabels(c ContainerInfo, namespaces []string) (DiscoveredServi
 		svc.Item.Href = l["homepage.href"]
 		svc.Item.Icon = l["homepage.icon"]
 		svc.Item.Description = l["homepage.description"]
-		if wType := l["homepage.widget.type"]; wType != "" {
+		if wType := l["homepage.widget.type"]; allowWidgetLabels && wType != "" {
 			svc.Item.Widget = &config.WidgetConfig{
 				Type:   wType,
 				URL:    l["homepage.widget.url"],
@@ -222,6 +272,9 @@ func parseContainerLabels(c ContainerInfo, namespaces []string) (DiscoveredServi
 	if svc.Item.Href == "" {
 		svc.Item.Href = extractTraefikHostURL(l)
 	}
+	if svc.Item.Href != "" && !config.IsSafeHref(svc.Item.Href) {
+		svc.Item.Href = ""
+	}
 	return svc, svc.Item.Name != ""
 }
 
@@ -239,7 +292,7 @@ func extractTraefikHostURL(labels map[string]string) string {
 	return ""
 }
 
-func queryDockerContainers(ctx context.Context, src config.DockerSourceConfig, _ *config.Secrets) ([]ContainerInfo, error) {
+func queryDockerContainers(ctx context.Context, src config.DockerSourceConfig, _ *config.Secrets, withStats bool) ([]ContainerInfo, error) {
 	client, baseURL, err := dockerHTTPClient(src)
 	if err != nil {
 		return nil, err
@@ -274,7 +327,15 @@ func queryDockerContainers(ctx context.Context, src config.DockerSourceConfig, _
 		if len(rc.Names) > 0 {
 			name = strings.TrimPrefix(rc.Names[0], "/")
 		}
+		port := 0
+		for _, p := range rc.Ports {
+			notWeb := p.PublicPort == 22 || p.PublicPort == 25 || p.PublicPort == 53
+			if p.Type == "tcp" && p.PublicPort > 0 && !notWeb && (port == 0 || p.PublicPort < port) {
+				port = p.PublicPort
+			}
+		}
 		out = append(out, ContainerInfo{
+			Port:   port,
 			ID:     rc.ID[:minInt(12, len(rc.ID))],
 			Name:   name,
 			Image:  rc.Image,
@@ -284,7 +345,7 @@ func queryDockerContainers(ctx context.Context, src config.DockerSourceConfig, _
 			Labels: rc.Labels,
 		})
 	}
-	if src.IncludeStats {
+	if withStats {
 		populateDockerStatsBounded(ctx, client, baseURL, out)
 	}
 	return out, nil
@@ -306,7 +367,7 @@ func populateDockerStatsBounded(ctx context.Context, client *http.Client, baseUR
 			case <-ctx.Done():
 				return
 			}
-			sCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			sCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 			defer cancel()
 			req, _ := http.NewRequestWithContext(sCtx, http.MethodGet, baseURL+"/containers/"+items[idx].ID+"/stats?stream=false", nil)
 			resp, err := client.Do(req)
@@ -319,11 +380,51 @@ func populateDockerStatsBounded(ctx context.Context, client *http.Client, baseUR
 			}
 			var st struct {
 				MemoryStats struct {
-					Usage uint64 `json:"usage"`
+					Usage uint64            `json:"usage"`
+					Stats map[string]uint64 `json:"stats"`
 				} `json:"memory_stats"`
+				CPUStats struct {
+					CPUUsage struct {
+						TotalUsage  uint64   `json:"total_usage"`
+						PercpuUsage []uint64 `json:"percpu_usage"`
+					} `json:"cpu_usage"`
+					SystemCPUUsage uint64 `json:"system_cpu_usage"`
+					OnlineCPUs     uint64 `json:"online_cpus"`
+				} `json:"cpu_stats"`
+				PreCPUStats struct {
+					CPUUsage struct {
+						TotalUsage uint64 `json:"total_usage"`
+					} `json:"cpu_usage"`
+					SystemCPUUsage uint64 `json:"system_cpu_usage"`
+				} `json:"precpu_stats"`
 			}
 			if json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&st) == nil {
-				items[idx].RAMMB = float64(st.MemoryStats.Usage) / (1024 * 1024)
+				pageCache := st.MemoryStats.Stats["inactive_file"]
+				if pageCache == 0 {
+					pageCache = st.MemoryStats.Stats["total_inactive_file"]
+				}
+				if pageCache == 0 {
+					pageCache = st.MemoryStats.Stats["cache"]
+				}
+				used := st.MemoryStats.Usage
+				if pageCache < used {
+					used -= pageCache
+				}
+				items[idx].RAMMB = float64(used) / (1024 * 1024)
+
+				if st.CPUStats.CPUUsage.TotalUsage > st.PreCPUStats.CPUUsage.TotalUsage &&
+					st.CPUStats.SystemCPUUsage > st.PreCPUStats.SystemCPUUsage {
+					cpuDelta := float64(st.CPUStats.CPUUsage.TotalUsage - st.PreCPUStats.CPUUsage.TotalUsage)
+					sysDelta := float64(st.CPUStats.SystemCPUUsage - st.PreCPUStats.SystemCPUUsage)
+					cpus := float64(st.CPUStats.OnlineCPUs)
+					if cpus <= 0 {
+						cpus = float64(len(st.CPUStats.CPUUsage.PercpuUsage))
+					}
+					if cpus <= 0 {
+						cpus = 1
+					}
+					items[idx].CPUPercent = (cpuDelta / sysDelta) * cpus * 100.0
+				}
 			}
 		}(i)
 	}

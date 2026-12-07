@@ -103,13 +103,17 @@ func (s *Service) fetchRSS(ctx context.Context, rawURL string, limit int) (any, 
 		return nil, err
 	}
 	var items []map[string]string
-	for i, it := range feed.Items {
-		if i >= limit {
+	for _, it := range feed.Items {
+		if len(items) >= limit {
 			break
+		}
+		safeLink := ""
+		if config.IsSafeHref(it.Link) {
+			safeLink = strings.TrimSpace(it.Link)
 		}
 		items = append(items, map[string]string{
 			"title":     it.Title,
-			"link":      it.Link,
+			"link":      safeLink,
 			"published": it.Published,
 		})
 	}

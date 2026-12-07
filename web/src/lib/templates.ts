@@ -107,8 +107,8 @@ export const MEME_PRESETS: MemePreset[] = [
   },
   {
     id: "local",
-    label: "Local Folder (/data/memes/)",
-    description: "100% offline shuffle of images placed in /data/memes/.",
+    label: "Local Folder (<dataDir>/memes/)",
+    description: "100% offline shuffle of images placed in <dataDir>/memes/.",
     source: "local",
   },
 ];
@@ -122,6 +122,58 @@ export const TEMPLATE_CATEGORIES: Array<{ id: TemplateCategory; label: string }>
   { id: "feeds", label: "Feeds & Weather" },
   { id: "fun", label: "Fun & Addons" },
 ];
+
+// Container image name (last path segment, no tag) -> template id, for "Found on your network".
+export const IMAGE_TEMPLATES: Record<string, string> = {
+  sonarr: "sonarr",
+  radarr: "radarr",
+  prowlarr: "prowlarr",
+  bazarr: "bazarr",
+  jellyfin: "jellyfin",
+  plex: "plex",
+  "pms-docker": "plex",
+  pihole: "pihole",
+  adguardhome: "adguard",
+  "uptime-kuma": "uptimekuma",
+  "immich-server": "immich",
+  "paperless-ngx": "paperless",
+  nextcloud: "nextcloud",
+  gitea: "gitea",
+  forgejo: "gitea",
+  traefik: "traefik",
+  "nginx-proxy-manager": "npm",
+  "wg-easy": "wg-easy",
+  qbittorrent: "qbittorrent",
+  sabnzbd: "sabnzbd",
+  tautulli: "tautulli",
+  overseerr: "overseerr",
+  jellyseerr: "overseerr",
+  beszel: "beszel",
+  prometheus: "prometheus",
+  "speedtest-tracker": "speedtest-tracker",
+};
+
+export function templateIdForImage(image: string): string {
+  const last = image.split("@")[0].split("/").pop() || "";
+  return IMAGE_TEMPLATES[last.split(":")[0].toLowerCase()] || "";
+}
+
+// Where each service hides its credential.
+export const CREDENTIAL_HELP: Record<string, string> = {
+  sonarr: "In Sonarr: Settings → General → API Key.",
+  radarr: "In Radarr: Settings → General → API Key.",
+  prowlarr: "In Prowlarr: Settings → General → API Key.",
+  bazarr: "In Bazarr: Settings → General → API Key.",
+  overseerr: "In Overseerr or Jellyseerr: Settings → General → API Key.",
+  jellyfin: "In Jellyfin: Dashboard → API Keys.",
+  paperless: "In Paperless: your profile → API Auth Token.",
+  immich: "In Immich: Account settings → API Keys.",
+  gitea: "In Gitea or Forgejo: Settings → Applications → Generate token.",
+  nextcloud: "In Nextcloud: Settings → Security → create an app password.",
+  tailscale: "In the Tailscale admin console: Settings → Keys.",
+  tautulli: "In Tautulli: Settings → Web Interface → API key.",
+  sabnzbd: "In SABnzbd: Config → General → API Key.",
+};
 
 // Custom templates sit strictly at the top per user preference.
 export const WIDGET_TEMPLATES: WidgetTemplate[] = [
@@ -673,6 +725,355 @@ export const WIDGET_TEMPLATES: WidgetTemplate[] = [
     defaultOptions: { height_px: 260 },
     sampleData: { url: "https://grafana.lan/d/homelab", height_px: 220 },
   },
+  // Productivity & Network Infrastructure Pack
+  {
+    id: "immich",
+    name: "Immich",
+    category: "homelab",
+    description: "Photo & video library totals and storage usage via Immich API.",
+    icon: "immich",
+    w: 4,
+    h: 2,
+    minW: 3,
+    maxW: 12,
+    minH: 1,
+    maxH: 3,
+    widgetType: "immich",
+    defaultHref: "https://photos.lan",
+    defaultWidgetURL: "http://immich-server:2283",
+    defaultSecretHint: "immich_api_key",
+    sampleData: { metrics: [{ label: "Photos", value: "24810" }, { label: "Videos", value: "612" }, { label: "Storage", value: "148.2 GB" }] },
+  },
+  {
+    id: "paperless",
+    name: "Paperless-ngx",
+    category: "homelab",
+    description: "Total archived documents, inbox queue, and tag count.",
+    icon: "paperless-ngx",
+    w: 4,
+    h: 2,
+    minW: 3,
+    maxW: 12,
+    minH: 1,
+    maxH: 3,
+    widgetType: "paperless",
+    defaultHref: "https://docs.lan",
+    defaultWidgetURL: "http://paperless:8000",
+    defaultSecretHint: "paperless_token",
+    sampleData: { metrics: [{ label: "Documents", value: "1420" }, { label: "Inbox", value: "3" }, { label: "Tags", value: "28" }] },
+  },
+  {
+    id: "nextcloud",
+    name: "Nextcloud",
+    category: "homelab",
+    description: "Server version, active users, free storage, and app updates.",
+    icon: "nextcloud",
+    w: 4,
+    h: 2,
+    minW: 3,
+    maxW: 12,
+    minH: 1,
+    maxH: 3,
+    widgetType: "nextcloud",
+    defaultHref: "https://cloud.lan",
+    defaultWidgetURL: "https://cloud.lan",
+    defaultSecretHint: "nextcloud_token",
+    sampleData: { metrics: [{ label: "Version", value: "30.0.4" }, { label: "Free", value: "1.4 TB" }, { label: "Users", value: "3/6" }] },
+  },
+  {
+    id: "gitea",
+    name: "Gitea / Forgejo",
+    category: "homelab",
+    description: "Repositories, unread notifications, and open issues count.",
+    icon: "gitea",
+    w: 4,
+    h: 2,
+    minW: 3,
+    maxW: 12,
+    minH: 1,
+    maxH: 3,
+    widgetType: "gitea",
+    defaultHref: "https://git.lan",
+    defaultWidgetURL: "http://gitea:3000",
+    defaultSecretHint: "gitea_token",
+    sampleData: { metrics: [{ label: "Repos", value: "32" }, { label: "Unread", value: "2" }, { label: "Issues", value: "7" }] },
+  },
+  {
+    id: "traefik",
+    name: "Traefik Proxy",
+    category: "system",
+    description: "HTTP routers, services, middlewares, and error count.",
+    icon: "traefik",
+    w: 4,
+    h: 2,
+    minW: 3,
+    maxW: 12,
+    minH: 1,
+    maxH: 3,
+    widgetType: "traefik",
+    defaultHref: "https://traefik.lan",
+    defaultWidgetURL: "http://traefik:8080",
+    defaultSecretHint: "traefik_pass",
+    sampleData: { metrics: [{ label: "Routers", value: "24" }, { label: "Services", value: "19" }, { label: "Middlewares", value: "8" }] },
+  },
+  {
+    id: "npm",
+    name: "Nginx Proxy Manager",
+    category: "system",
+    description: "Enabled/total proxy hosts and SSL-protected domains.",
+    icon: "nginx",
+    w: 4,
+    h: 2,
+    minW: 3,
+    maxW: 12,
+    minH: 1,
+    maxH: 3,
+    widgetType: "npm",
+    defaultHref: "http://npm.lan:81",
+    defaultWidgetURL: "http://npm:81",
+    defaultSecretHint: "npm_pass",
+    sampleData: { metrics: [{ label: "Hosts", value: "16/18" }, { label: "SSL", value: "15" }] },
+  },
+  {
+    id: "unifi",
+    name: "UniFi Network",
+    category: "system",
+    description: "WAN status, connected clients, and adopted devices.",
+    icon: "mdi:wifi",
+    iconColor: "#41BDF5",
+    w: 4,
+    h: 2,
+    minW: 3,
+    maxW: 12,
+    minH: 1,
+    maxH: 3,
+    widgetType: "unifi",
+    defaultHref: "https://unifi.lan",
+    defaultWidgetURL: "https://192.168.1.1",
+    defaultSecretHint: "unifi_pass",
+    defaultOptions: { site: "default", insecure_tls: true },
+    sampleData: { metrics: [{ label: "WAN", value: "ok" }, { label: "Clients", value: "42" }, { label: "Devices", value: "5" }] },
+  },
+  {
+    id: "opnsense",
+    name: "OPNsense Firewall",
+    category: "system",
+    description: "Gateway health (online/total), RTT latency, and packet loss.",
+    icon: "mdi:shield-check",
+    iconColor: "#FF7A45",
+    w: 4,
+    h: 2,
+    minW: 3,
+    maxW: 12,
+    minH: 1,
+    maxH: 3,
+    widgetType: "opnsense",
+    defaultHref: "https://opnsense.lan",
+    defaultWidgetURL: "https://192.168.1.1",
+    defaultSecretHint: "opnsense_secret",
+    defaultOptions: { insecure_tls: true },
+    sampleData: { metrics: [{ label: "Gateways", value: "2/2" }, { label: "RTT", value: "4.2 ms" }, { label: "Loss", value: "0.0 %" }] },
+  },
+  {
+    id: "wg-easy",
+    name: "WireGuard (wg-easy)",
+    category: "system",
+    description: "Active VPN peers and aggregate RX / TX transfer totals.",
+    icon: "wireguard",
+    w: 4,
+    h: 2,
+    minW: 3,
+    maxW: 12,
+    minH: 1,
+    maxH: 3,
+    widgetType: "wg-easy",
+    defaultHref: "http://wg-easy.lan:51821",
+    defaultWidgetURL: "http://wg-easy:51821",
+    defaultSecretHint: "wgeasy_pass",
+    sampleData: { metrics: [{ label: "Active", value: "3/8" }, { label: "RX", value: "12.4 GB" }, { label: "TX", value: "4.8 GB" }] },
+  },
+  // Media, *arr Stack & Download Clients Pack
+  {
+    id: "prowlarr",
+    name: "Prowlarr",
+    category: "homelab",
+    description: "Enabled indexers, total search queries, and grabs.",
+    icon: "prowlarr",
+    w: 4,
+    h: 2,
+    minW: 3,
+    maxW: 12,
+    minH: 1,
+    maxH: 3,
+    widgetType: "prowlarr",
+    defaultHref: "http://prowlarr.lan:9696",
+    defaultWidgetURL: "http://prowlarr:9696",
+    defaultSecretHint: "prowlarr_api_key",
+    sampleData: { metrics: [{ label: "Indexers", value: "12/14" }, { label: "Queries", value: "842" }, { label: "Grabs", value: "64" }] },
+  },
+  {
+    id: "bazarr",
+    name: "Bazarr",
+    category: "homelab",
+    description: "Wanted episode and movie subtitle counts.",
+    icon: "bazarr",
+    w: 4,
+    h: 2,
+    minW: 3,
+    maxW: 12,
+    minH: 1,
+    maxH: 3,
+    widgetType: "bazarr",
+    defaultHref: "http://bazarr.lan:6767",
+    defaultWidgetURL: "http://bazarr:6767",
+    defaultSecretHint: "bazarr_api_key",
+    sampleData: { metrics: [{ label: "Series", value: "18" }, { label: "Movies", value: "5" }, { label: "Wanted", value: "23" }] },
+  },
+  {
+    id: "overseerr",
+    name: "Overseerr / Jellyseerr",
+    category: "homelab",
+    description: "Pending, approved, and available media requests.",
+    icon: "overseerr",
+    w: 4,
+    h: 2,
+    minW: 3,
+    maxW: 12,
+    minH: 1,
+    maxH: 3,
+    widgetType: "overseerr",
+    defaultHref: "http://overseerr.lan:5055",
+    defaultWidgetURL: "http://overseerr:5055",
+    defaultSecretHint: "overseerr_api_key",
+    sampleData: { metrics: [{ label: "Pending", value: "2" }, { label: "Approved", value: "14" }, { label: "Available", value: "128" }] },
+  },
+  {
+    id: "tautulli",
+    name: "Tautulli",
+    category: "homelab",
+    description: "Live Plex streams, active transcodes, and total bandwidth.",
+    icon: "plex",
+    w: 4,
+    h: 2,
+    minW: 3,
+    maxW: 12,
+    minH: 1,
+    maxH: 3,
+    widgetType: "tautulli",
+    defaultHref: "http://tautulli.lan:8181",
+    defaultWidgetURL: "http://tautulli:8181",
+    defaultSecretHint: "tautulli_api_key",
+    sampleData: { metrics: [{ label: "Streams", value: "3" }, { label: "Transcodes", value: "1" }, { label: "Bandwidth", value: "24.5", unit: " Mbps" }] },
+  },
+  {
+    id: "qbittorrent",
+    name: "qBittorrent",
+    category: "homelab",
+    description: "Live download/upload transfer speeds and active torrents.",
+    icon: "qbittorrent",
+    w: 4,
+    h: 2,
+    minW: 3,
+    maxW: 12,
+    minH: 1,
+    maxH: 3,
+    widgetType: "qbittorrent",
+    defaultHref: "http://qbittorrent.lan:8080",
+    defaultWidgetURL: "http://qbittorrent:8080",
+    defaultSecretHint: "qbit_pass",
+    sampleData: { metrics: [{ label: "Down", value: "18.4 MB/s" }, { label: "Up", value: "3.2 MB/s" }, { label: "Active", value: "4" }] },
+  },
+  {
+    id: "sabnzbd",
+    name: "SABnzbd",
+    category: "homelab",
+    description: "Live Usenet download speed, remaining queue size, and slots.",
+    icon: "sabnzbd",
+    w: 4,
+    h: 2,
+    minW: 3,
+    maxW: 12,
+    minH: 1,
+    maxH: 3,
+    widgetType: "sabnzbd",
+    defaultHref: "http://sabnzbd.lan:8080",
+    defaultWidgetURL: "http://sabnzbd:8080",
+    defaultSecretHint: "sabnzbd_api_key",
+    sampleData: { metrics: [{ label: "Speed", value: "42.5 MB/s" }, { label: "Left", value: "4.1 GB" }, { label: "Queue", value: "2" }] },
+  },
+];
+
+export interface HTTPJSONRecipe {
+  id: string;
+  label: string;
+  description: string;
+  urlPlaceholder: string;
+  method: "GET" | "POST";
+  body?: string;
+  headers?: Array<{ key: string; value: string }>;
+  fields: Array<{ label: string; path: string; unit?: string; format?: string }>;
+}
+
+export const HTTP_JSON_RECIPES: HTTPJSONRecipe[] = [
+  {
+    id: "gatus",
+    label: "Gatus Endpoint Statuses",
+    description: "Read healthy/total monitored endpoints from Gatus /api/v1/endpoints/statuses.",
+    urlPlaceholder: "http://gatus:8080/api/v1/endpoints/statuses",
+    method: "GET",
+    fields: [
+      { label: "Endpoints", path: "#"},
+      { label: "First", path: "0.name" },
+      { label: "OK", path: "0.results.0.success" },
+    ],
+  },
+  {
+    id: "scrutiny",
+    label: "Scrutiny Disk SMART Summary",
+    description: "Disk count and SMART status summary from Scrutiny /api/summary.",
+    urlPlaceholder: "http://scrutiny:8080/api/summary",
+    method: "GET",
+    fields: [
+      { label: "Drives", path: "data.summary.@keys.#" },
+      { label: "OK", path: "success" },
+    ],
+  },
+  {
+    id: "healthchecks",
+    label: "Healthchecks.io Checks",
+    description: "Monitored cron checks via Healthchecks /api/v3/checks/ (set X-Api-Key header).",
+    urlPlaceholder: "https://healthchecks.lan/api/v3/checks/",
+    method: "GET",
+    headers: [{ key: "X-Api-Key", value: "${secret:healthchecks_api_key}" }],
+    fields: [
+      { label: "Checks", path: "checks.#" },
+      { label: "Up", path: "checks.#(status==\"up\")#|#" },
+      { label: "Down", path: "checks.#(status==\"down\")#|#" },
+    ],
+  },
+  {
+    id: "gluetun",
+    label: "Gluetun VPN Public IP",
+    description: "Public IP, country, and city from Gluetun control server /v1/publicip/ip.",
+    urlPlaceholder: "http://gluetun:8000/v1/publicip/ip",
+    method: "GET",
+    fields: [
+      { label: "IP", path: "public_ip" },
+      { label: "Country", path: "country" },
+      { label: "City", path: "city" },
+    ],
+  },
+  {
+    id: "generic-health",
+    label: "Generic REST Health / Version",
+    description: "Starter mapping for any JSON API returning status, version, and uptime.",
+    urlPlaceholder: "https://api.example.lan/health",
+    method: "GET",
+    fields: [
+      { label: "Status", path: "status" },
+      { label: "Version", path: "version" },
+    ],
+  },
 ];
 
 export const CURATED_DASHBOARD_ICONS = [
@@ -708,10 +1109,87 @@ export const COLOR_SWATCHES = [
   "#2CC5C0", "#41BDF5", "#4CC38A", "#F5C451", "#FF7A45", "#F2555A", "#A78BFA", "#EC4899",
 ];
 
+export const WIDGET_UI_DOCS_BASE =
+  "https://github.com/Literally-davca/deck/blob/main/docs/widgets-ui.md";
+
+export const WIDGET_YAML_DOCS_URL =
+  "https://github.com/Literally-davca/deck/blob/main/docs/widgets-yaml.md";
+
+const WIDGET_DOC_ANCHORS: Record<string, string> = {
+  "": "service-link",
+  "http-json": "custom-http-json-pro",
+  tabs: "tabbed-widget-stack",
+  "home-assistant": "home-assistant",
+  action: "action-buttons",
+  "server-stats": "host-docker-and-moorage",
+  "docker-containers": "host-docker-and-moorage",
+  moorage: "host-docker-and-moorage",
+  beszel: "monitoring-and-virtualization",
+  proxmox: "monitoring-and-virtualization",
+  prometheus: "monitoring-and-virtualization",
+  uptimekuma: "monitoring-and-virtualization",
+  ping: "monitoring-and-virtualization",
+  pihole: "dns-and-vpn",
+  adguard: "dns-and-vpn",
+  tailscale: "dns-and-vpn",
+  "wg-easy": "dns-and-vpn",
+  "speedtest-tracker": "dns-and-vpn",
+  traefik: "reverse-proxies-and-firewalls",
+  npm: "reverse-proxies-and-firewalls",
+  "nginx-proxy-manager": "reverse-proxies-and-firewalls",
+  unifi: "reverse-proxies-and-firewalls",
+  opnsense: "reverse-proxies-and-firewalls",
+  jellyfin: "media-servers-and-requests",
+  plex: "media-servers-and-requests",
+  tautulli: "media-servers-and-requests",
+  overseerr: "media-servers-and-requests",
+  jellyseerr: "media-servers-and-requests",
+  sonarr: "arr-stack",
+  radarr: "arr-stack",
+  prowlarr: "arr-stack",
+  bazarr: "arr-stack",
+  qbittorrent: "download-clients",
+  sabnzbd: "download-clients",
+  immich: "productivity-and-self-hosted-apps",
+  paperless: "productivity-and-self-hosted-apps",
+  nextcloud: "productivity-and-self-hosted-apps",
+  gitea: "productivity-and-self-hosted-apps",
+  forgejo: "productivity-and-self-hosted-apps",
+  rss: "feeds-weather-and-utilities",
+  releases: "feeds-weather-and-utilities",
+  weather: "feeds-weather-and-utilities",
+  calendar: "feeds-weather-and-utilities",
+  search: "feeds-weather-and-utilities",
+  meme: "meme-a-day-or-hour",
+  iframe: "iframe-and-addon-panel",
+};
+
+export function widgetDocURL(widgetType: string): string {
+  const key = (widgetType || "").trim().toLowerCase();
+  const anchor = WIDGET_DOC_ANCHORS[key];
+  return anchor ? `${WIDGET_UI_DOCS_BASE}#${anchor}` : WIDGET_UI_DOCS_BASE;
+}
+
 export function sampleDataForWidget(item: ItemConfig): Record<string, unknown> | null {
   if (!item.widget) return null;
+  if (item.widget.type === "action") {
+    const mode = String(item.widget.options?.mode || "webhook") === "wol" ? "wol" : "webhook";
+    const label = String(item.widget.options?.label || (mode === "wol" ? "Wake PC" : "Trigger"));
+    return mode === "wol"
+      ? { mode: "wol", label, online: true, latency_ms: 4 }
+      : { mode: "webhook", label };
+  }
+  if (item.widget.type === "http-json" && Array.isArray(item.widget.fields) && item.widget.fields.length > 0) {
+    return {
+      metrics: item.widget.fields.map((f) => ({
+        label: f.label || f.path || "Field",
+        value: "—",
+        unit: f.unit || "",
+      })),
+    };
+  }
   const tpl = WIDGET_TEMPLATES.find((t) => t.widgetType === item.widget?.type);
-  return tpl?.sampleData ? structuredClone(tpl.sampleData) : { metrics: [{ label: "Status", value: "Ready" }] };
+  return tpl?.sampleData ? JSON.parse(JSON.stringify(tpl.sampleData)) : { metrics: [{ label: "Status", value: "Ready" }] };
 }
 
 export function sizeBoundsForItem(item: ItemConfig, maxCols = 12): SizeBounds {

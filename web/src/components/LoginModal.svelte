@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import { api } from "../lib/api";
+  import { loginWithPasskey } from "../lib/webauthn";
 
   interface Props {
     oidcEnabled: boolean;
@@ -8,6 +9,8 @@
     oidcAutoRedirect?: boolean;
     oidcHideLocal?: boolean;
     passkeysEnabled: boolean;
+    initialError?: string;
+    forceLocal?: boolean;
     onSuccess: () => void;
     onClose: () => void;
   }
@@ -18,20 +21,23 @@
     oidcAutoRedirect = false,
     oidcHideLocal = false,
     passkeysEnabled,
+    initialError = "",
+    forceLocal: forceLocalProp = false,
     onSuccess,
     onClose,
   }: Props = $props();
 
   let username = $state("admin");
   let password = $state("");
-  let errorMsg = $state("");
+  let errorMsg = $state(untrack(() => initialError));
   let busy = $state(false);
   const forceLocal =
-    typeof window !== "undefined" && new URLSearchParams(window.location.search).get("local") === "1";
+    untrack(() => forceLocalProp) ||
+    (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("local") === "1");
   let showLocalForm = $state(untrack(() => !oidcHideLocal || forceLocal));
 
   onMount(() => {
-    if (oidcEnabled && oidcAutoRedirect && !forceLocal) {
+    if (oidcEnabled && oidcAutoRedirect && !forceLocal && !errorMsg) {
       window.location.href = "/api/auth/oidc/start";
     }
   });
@@ -48,6 +54,19 @@
       onSuccess();
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : "Sign in failed";
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function submitPasskey() {
+    busy = true;
+    errorMsg = "";
+    try {
+      await loginWithPasskey(username);
+      onSuccess();
+    } catch (e) {
+      errorMsg = e instanceof Error ? e.message : "Passkey sign in failed";
     } finally {
       busy = false;
     }
@@ -82,7 +101,9 @@
 
       <div class="modal-actions">
         {#if passkeysEnabled}
-          <span class="hint">Passkeys active on account</span>
+          <button type="button" class="btn btn-ghost" disabled={busy} onclick={submitPasskey}>
+            Sign in with Passkey
+          </button>
         {:else}
           <span></span>
         {/if}

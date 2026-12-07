@@ -20,16 +20,16 @@ import (
 )
 
 const (
-	MaxBundleBytes   = 32 * 1024 * 1024
-	MaxBundleFiles   = 500
-	bundleMagicHdr   = "DECKENC1"
+	MaxBundleBytes = 32 * 1024 * 1024
+	MaxBundleFiles = 500
+	bundleMagicHdr = "DECKENC1"
 )
 
 // RestorePreview lists files in an uploaded backup bundle before applying.
 type RestorePreview struct {
-	Files            []string `json:"files"`
-	HasEncryptedSec  bool     `json:"has_encrypted_secrets"`
-	NeedsPassphrase  bool     `json:"needs_passphrase"`
+	Files           []string `json:"files"`
+	HasEncryptedSec bool     `json:"has_encrypted_secrets"`
+	NeedsPassphrase bool     `json:"needs_passphrase"`
 }
 
 // ExportBundle packs deck.yaml, boards/*.yaml, custom.css, icons/, and optionally passphrase-encrypted secrets.yaml.
@@ -113,7 +113,7 @@ func PreviewBundle(raw []byte) (RestorePreview, error) {
 	return out, nil
 }
 
-// RestoreBundle validates and applies a .tar.gz bundle to dataDir (backing up existing deck.yaml/secrets.yaml).
+// RestoreBundle validates the entire .tar.gz bundle in an isolated staging dir before modifying dataDir.
 func RestoreBundle(mgr *config.Manager, raw []byte, passphrase string) (*config.Snapshot, error) {
 	files, err := unpackBundle(raw)
 	if err != nil {
@@ -123,6 +123,8 @@ func RestoreBundle(mgr *config.Manager, raw []byte, passphrase string) (*config.
 	if !ok {
 		return nil, errors.New("backup bundle is missing deck.yaml")
 	}
+
+	var parsedSec *config.Secrets
 	if encSec, hasEnc := files["secrets.yaml.enc"]; hasEnc {
 		if strings.TrimSpace(passphrase) == "" {
 			return nil, errors.New("passphrase required to decrypt secrets.yaml.enc")
@@ -131,27 +133,58 @@ func RestoreBundle(mgr *config.Manager, raw []byte, passphrase string) (*config.
 		if err != nil {
 			return nil, fmt.Errorf("decrypt secrets.yaml.enc: %w", err)
 		}
-		// Back up existing secrets and write decrypted bytes atomically.
-		if oldSec, err := os.ReadFile(config.SecretsPath(mgr.DataDir())); err == nil {
-			_ = os.WriteFile(config.SecretsPath(mgr.DataDir())+".bak", oldSec, 0o600)
+		var tmpSecDir = ""
+		var parseErr error
+		if tmpSecDir, parseErr = os.MkdirTemp("", "deck-sec-check-*"); parseErr == nil {
+			_ = os.WriteFile(config.SecretsPath(tmpSecDir), plainSec, 0o600)
+			parsedSec, parseErr = config.LoadSecrets(tmpSecDir)
+			_ = os.RemoveAll(tmpSecDir)
 		}
-		if err := os.WriteFile(config.SecretsPath(mgr.DataDir()), plainSec, 0o600); err != nil {
-			return nil, err
+		if parseErr != nil {
+			return nil, fmt.Errorf("invalid secrets.yaml in bundle: %w", parseErr)
 		}
 	}
 
+	// Stage and validate full config (+ any included files) before modifying live dataDir.
+	stageDir, err := os.MkdirTemp("", "deck-restore-stage-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(stageDir)
+	for rel, content := range files {
+		if rel == "secrets.yaml.enc" || rel == "secrets.yaml" {
+			continue
+		}
+		target := filepath.Join(stageDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(target, content, 0o640); err != nil {
+			return nil, err
+		}
+	}
+	if parsedSec != nil {
+		_ = config.SaveSecrets(stageDir, parsedSec)
+	}
+	if _, err := config.NewManager(stageDir).Load(); err != nil {
+		return nil, fmt.Errorf("invalid backup configuration: %w", err)
+	}
+
+	// Only after staging validation passes, write auxiliary files and atomically swap main files.
 	for rel, content := range files {
 		if rel == "deck.yaml" || rel == "secrets.yaml.enc" || rel == "secrets.yaml" {
 			continue
 		}
 		target := filepath.Join(mgr.DataDir(), filepath.FromSlash(rel))
-		_ = os.MkdirAll(filepath.Dir(target), 0o750)
+		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+			return nil, err
+		}
 		if err := os.WriteFile(target, content, 0o640); err != nil {
 			return nil, err
 		}
 	}
 
-	return mgr.ReplaceMainFiles(deckYAML, nil)
+	return mgr.ReplaceMainFiles(deckYAML, parsedSec)
 }
 
 func unpackBundle(raw []byte) (map[string][]byte, error) {

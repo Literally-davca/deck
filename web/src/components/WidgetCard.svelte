@@ -1,6 +1,8 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { api, type ContainerStatus, type ItemConfig } from "../lib/api";
+  import { api, appendKioskToken, safeHref, type ContainerStatus, type ItemConfig, type WidgetConfig } from "../lib/api";
+  import { assessTile, describeError, isMonitored } from "../lib/health";
+  import { tileHealth } from "../lib/health.svelte";
 
   interface Props {
     boardSlug: string;
@@ -14,6 +16,8 @@
     previewData?: Record<string, unknown> | null;
     previewLoading?: boolean;
     previewError?: string;
+    /** opens this tile's settings; only passed to people who may edit it */
+    onFix?: (itemID: string) => void;
   }
 
   let {
@@ -28,6 +32,7 @@
     previewData = null,
     previewLoading = false,
     previewError = "",
+    onFix,
   }: Props = $props();
 
   let loading = $state(false);
@@ -36,9 +41,20 @@
   let data = $state<Record<string, unknown> | null>(null);
   let activeTab = $state(0);
   let lightboxOpen = $state(false);
+  let lightboxPanelEl = $state<HTMLDivElement | null>(null);
   let iframeLightbox = $state(false);
+
+  $effect(() => {
+    if (lightboxOpen && lightboxPanelEl) {
+      const opener = document.activeElement as HTMLElement | null;
+      lightboxPanelEl.focus();
+      return () => opener?.focus();
+    }
+  });
   let memeCooldown = $state(false);
   let searchQuery = $state("");
+  let lastUpdatedAt = $state(0);
+  let nowTick = $state(Date.now());
 
   let actionBusy = $state(false);
   let actionFeedback = $state<{ ok: boolean; msg: string } | null>(null);
@@ -60,11 +76,13 @@
       }
       const qs = params.toString();
       const q = qs ? `?${qs}` : "";
-      const res = await api<{ data?: Record<string, unknown>; stale?: boolean; error?: string }>(
+      const res = await api<{ data?: Record<string, unknown>; stale?: boolean; error?: string; fetched_at?: string }>(
         `/api/boards/${encodeURIComponent(boardSlug)}/widgets/${encodeURIComponent(item.id)}${q}`
       );
       if (res.data) {
         data = res.data;
+        lastUpdatedAt = (res.fetched_at && Date.parse(res.fetched_at)) || Date.now();
+        nowTick = Date.now();
       }
       stale = Boolean(res.stale);
       if (res.error && !res.data) {
@@ -102,9 +120,15 @@
     }
   }
 
+  const activeChildWidget = $derived(
+    item.widget?.type === "tabs" && item.widget.tabs?.length
+      ? item.widget.tabs[activeTab]?.widget ?? item.widget.tabs[0]?.widget
+      : item.widget
+  );
+
   function requestTriggerAction() {
-    if (kiosk || actionBusy) return;
-    if (item.widget?.confirm) {
+    if (kiosk || actionBusy || inEditWrapper) return;
+    if (activeChildWidget?.confirm || item.widget?.confirm) {
       confirmOpen = true;
       return;
     }
@@ -121,16 +145,21 @@
     actionBusy = true;
     actionFeedback = null;
     try {
+      const tabQs = item.widget?.type === "tabs" ? `?tab=${activeTab}` : "";
       const res = await api<{ ok: boolean; message?: string; action?: string; data?: Record<string, unknown> }>(
-        `/api/boards/${encodeURIComponent(boardSlug)}/widgets/${encodeURIComponent(item.id)}/action`,
+        `/api/boards/${encodeURIComponent(boardSlug)}/widgets/${encodeURIComponent(item.id)}/action${tabQs}`,
         { method: "POST" }
       );
       if (res.data) {
-        data = res.data;
+        if (item.widget?.type === "tabs" && data) {
+          data = { ...data, tab_data: res.data };
+        } else {
+          data = res.data;
+        }
       }
       actionFeedback = { ok: true, msg: res.message || res.action || "Done" };
-      const isWoL = item.widget?.options?.mode === "wol" || res.action === "wol";
-      if (isWoL && (item.widget?.options?.status_host || effectiveData?.status_host)) {
+      const isWoL = activeChildWidget?.options?.mode === "wol" || res.action === "wol";
+      if (isWoL && (activeChildWidget?.options?.status_host || effectiveData?.status_host)) {
         setTimeout(() => loadWidget(true), 4500);
       }
     } catch (e) {
@@ -139,6 +168,72 @@
       actionBusy = false;
       setTimeout(() => (actionFeedback = null), 3500);
     }
+  }
+
+  function parseRefreshMs(w?: WidgetConfig, hasStatusHost = false): number {
+    if (!w) return 0;
+    const raw = (w.refresh || "").trim();
+    if (raw) {
+      const m = raw.match(/^(\d+)\s*(ms|s|m|h)?$/i);
+      if (m) {
+        const n = Number(m[1]);
+        const unit = (m[2] || "s").toLowerCase();
+        const mult = unit === "ms" ? 1 : unit === "h" ? 3600_000 : unit === "m" ? 60_000 : 1000;
+        const ms = n * mult;
+        return ms > 0 ? Math.max(5_000, ms) : 0;
+      }
+    }
+    switch (w.type) {
+      case "ping":
+      case "server-stats":
+      case "docker-containers":
+      case "beszel":
+      case "proxmox":
+      case "tailscale":
+      case "moorage":
+      case "traefik":
+      case "npm":
+      case "nginx-proxy-manager":
+      case "unifi":
+      case "opnsense":
+      case "wg-easy":
+      case "qbittorrent":
+      case "sabnzbd":
+      case "tautulli":
+        return 30_000;
+      case "home-assistant":
+      case "http-json":
+      case "speedtest":
+      case "speedtest-tracker":
+      case "immich":
+      case "paperless":
+      case "nextcloud":
+      case "gitea":
+      case "forgejo":
+      case "prowlarr":
+      case "bazarr":
+      case "overseerr":
+      case "jellyseerr":
+      case "rss":
+      case "releases":
+      case "weather":
+      case "tabs":
+        return 60_000;
+      case "action":
+        return hasStatusHost || Boolean(w.options?.status_host) ? 30_000 : 0;
+      default:
+        return 0;
+    }
+  }
+
+  function formatRelativeAge(ts: number, now: number, prefix = "Updated"): string {
+    if (!ts) return "";
+    const sec = Math.max(0, Math.floor((now - ts) / 1000));
+    if (sec < 5) return `${prefix} just now`;
+    if (sec < 60) return `${prefix} ${sec}s ago`;
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${prefix} ${min}m ago`;
+    return `${prefix} ${Math.floor(min / 60)}h ago`;
   }
 
   $effect(() => {
@@ -150,6 +245,52 @@
       void statusHost;
       untrack(() => loadWidget(false));
     }
+  });
+
+  $effect(() => {
+    if (previewMode || !item.widget) return;
+    const intervalMs = parseRefreshMs(item.widget, Boolean(effectiveData?.status_host));
+    if (intervalMs <= 0) return;
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible" && Date.now() - lastUpdatedAt >= intervalMs) {
+        void loadWidget(false);
+      }
+    };
+    const pollId = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void loadWidget(false);
+      }
+    }, intervalMs);
+    const tickId = window.setInterval(() => {
+      if (document.visibilityState === "visible" && lastUpdatedAt > 0) {
+        nowTick = Date.now();
+      }
+    }, 5_000);
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      window.clearInterval(pollId);
+      window.clearInterval(tickId);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  });
+
+  // Report to the "needs attention" strip.
+  $effect(() => {
+    if (previewMode || inEditWrapper) return;
+    if (!isMonitored(item.widget?.type) && !containerStatus) return;
+    const key = `${boardSlug}/${item.id}`;
+    const health = assessTile({
+      name: item.name,
+      widgetType: item.widget?.type,
+      data,
+      error: errorMsg,
+      stale,
+      container: containerStatus,
+    });
+    tileHealth[key] = { board: boardSlug, id: item.id, ...health };
+    return () => delete tileHealth[key];
   });
 
   function handleWindowKey(ev: KeyboardEvent) {
@@ -176,11 +317,11 @@
   const tileAccent = $derived(item.color || item.icon_color || "");
   const canInvokeWidgetAction = $derived(
     !kiosk &&
-      (canEdit || Boolean(item.widget?.allow_viewers)) &&
-      ((item.widget?.type === "action") ||
-        (item.widget?.type === "home-assistant" &&
-          String(effectiveData?.tap_action || item.widget?.options?.tap_action || "") !== "none" &&
-          String(effectiveData?.tap_action || item.widget?.options?.tap_action || "") !== ""))
+      (canEdit || Boolean(activeChildWidget?.allow_viewers || item.widget?.allow_viewers)) &&
+      ((activeChildWidget?.type === "action") ||
+        (activeChildWidget?.type === "home-assistant" &&
+          String(effectiveData?.tap_action || effectiveData?.tab_data?.tap_action || activeChildWidget?.options?.tap_action || "") !== "none" &&
+          String(effectiveData?.tap_action || effectiveData?.tab_data?.tap_action || activeChildWidget?.options?.tap_action || "") !== ""))
   );
   const tileStyle = $derived.by(() => {
     const parts: string[] = [];
@@ -207,6 +348,8 @@
   class:hide-mobile={Boolean(item.hide_on_mobile) && !inEditWrapper}
   class:in-edit={inEditWrapper}
   style={tileStyle}
+  data-tile={inEditWrapper || previewMode ? undefined : item.id}
+  tabindex="-1"
 >
   <div class="tile-head">
     <div class="tile-title-wrap">
@@ -230,8 +373,8 @@
         {/if}
       </div>
       <div class="tile-meta">
-        {#if item.href}
-          <a class="tile-name" href={item.href} target="_blank" rel="noopener noreferrer">{item.name}</a>
+        {#if safeHref(item.href)}
+          <a class="tile-name" href={safeHref(item.href)} target="_blank" rel="noopener noreferrer">{item.name}</a>
         {:else}
           <span class="tile-name">{item.name}</span>
         {/if}
@@ -278,16 +421,16 @@
           title={effectiveData.online ? `Online (${effectiveData.probe || "probe"} · ${effectiveData.latency_ms ?? 0}ms)` : `Offline (${effectiveData.status_host})`}
         ></span>
       {/if}
-      {#if item.widget?.type === "home-assistant" && canInvokeWidgetAction}
+      {#if (activeChildWidget?.type === "home-assistant" || activeChildWidget?.type === "action") && canInvokeWidgetAction && (item.widget?.type === "home-assistant" || item.widget?.type === "tabs")}
         <button
           type="button"
           class="ha-toggle-btn"
           class:active={isActiveState}
-          disabled={actionBusy}
+          disabled={actionBusy || inEditWrapper}
           onclick={requestTriggerAction}
-          title="Trigger Home Assistant action"
+          title={activeChildWidget?.type === "action" ? "Trigger active tab action" : "Trigger Home Assistant action"}
         >
-          {actionBusy ? "..." : isActiveState ? "ON" : "Run"}
+          {actionBusy ? "..." : activeChildWidget?.type === "action" ? String(activeChildWidget.options?.label || "Run") : isActiveState ? "ON" : "Run"}
         </button>
       {/if}
     </div>
@@ -302,11 +445,58 @@
       </div>
     {:else if wType === "moorage" && wData.summary}
       {@const sum = wData.summary as Record<string, number>}
+      {@const hosts = Array.isArray(wData.hosts) ? (wData.hosts as Array<Record<string, any>>) : []}
+      {@const downChecks = Array.isArray(wData.checks)
+        ? (wData.checks as Array<Record<string, any>>).filter((c) => String(c.status || "").toLowerCase() !== "up")
+        : []}
       <div class="metrics-row">
         <div><span class="m-lbl">Hosts</span><span class="m-val mono">{sum.hostsOnline}/{sum.hostsTotal}</span></div>
-        <div><span class="m-lbl">Stacks</span><span class="m-val mono">{sum.stacksRunning}/{sum.stacksTotal}</span></div>
+        <div>
+          <span class="m-lbl">Stacks</span>
+          <span class="m-val mono">
+            {sum.stacksRunning}/{sum.stacksTotal}
+            {#if (sum.stacksPartial ?? 0) > 0}
+              <span class="pill-mini" style="margin-left:4px;color:var(--warn, #e3a008);" title="Partially running stacks">+{sum.stacksPartial} partial</span>
+            {/if}
+          </span>
+        </div>
         <div><span class="m-lbl">Updates</span><span class="m-val mono" class:accent={sum.updatesAvailable > 0}>{sum.updatesAvailable}</span></div>
+        {#if (sum.checksTotal ?? 0) > 0 || (sum.checksDown ?? 0) > 0}
+          <div>
+            <span class="m-lbl">Checks</span>
+            <span class="m-val mono" style={(sum.checksDown ?? 0) > 0 ? "color:var(--adrift-text);" : ""}>
+              {(sum.checksDown ?? 0) > 0 ? `${sum.checksDown} down` : `${sum.checksUp ?? 0}/${sum.checksTotal ?? 0} up`}
+            </span>
+          </div>
+        {/if}
       </div>
+      {#if downChecks.length > 0}
+        <div class="list-compact" style="margin-top:6px;">
+          <div class="list-row">
+            <span class="m-lbl" style="color:var(--adrift-text);">Failing checks</span>
+            <span class="mono m-lbl" style="color:var(--adrift-text);">
+              {downChecks.slice(0, 3).map((c) => String(c.name || "check")).join(", ")}{downChecks.length > 3 ? ` +${downChecks.length - 3}` : ""}
+            </span>
+          </div>
+        </div>
+      {/if}
+      {#if hosts.length > 0}
+        <div class="list-compact" style="margin-top:6px;">
+          {#each hosts.slice(0, 3) as h}
+            <div class="list-row">
+              <span class="row-host">
+                <span class="status-dot" class:up={Boolean(h.online)} class:down={!h.online}></span>
+                <span>{String(h.name || h.id || "host")}</span>
+              </span>
+              {#if h.online}
+                <span class="mono m-lbl">CPU {Math.round(Number(h.cpuPercent ?? 0))}% · RAM {Math.round(Number(h.ramPercent ?? 0))}%</span>
+              {:else}
+                <span class="mono m-lbl" style="color:var(--adrift-text);">offline</span>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
     {:else if wType === "beszel" && wData.mode === "overview" && Array.isArray(wData.systems)}
       {@const systems = wData.systems as Array<{ name: string; status: string; cpu: string; mem: string; disk: string }>}
       <div class="list-compact">
@@ -320,7 +510,11 @@
               <span class="status-dot" class:up={sys.status === "up"} class:down={sys.status !== "up"}></span>
               <span>{sys.name}</span>
             </span>
-            <span class="mono m-lbl">CPU {sys.cpu}% · RAM {sys.mem}%</span>
+            {#if sys.status === "up"}
+              <span class="mono m-lbl">CPU {sys.cpu}% · RAM {sys.mem}%</span>
+            {:else}
+              <span class="mono m-lbl" style="color:var(--adrift-text);">{sys.status || "down"}</span>
+            {/if}
           </div>
         {/each}
       </div>
@@ -329,7 +523,7 @@
       <div class="list-compact">
         <div class="list-row">
           <span class="m-lbl">Tailnet</span>
-          <span class="pill-mini up">{wData.online}/{wData.total} online</span>
+          <span class="pill-mini" class:up={Number(wData.online) === Number(wData.total)}>{wData.online}/{wData.total} online</span>
         </div>
         {#each devices.slice(0, 5) as dev}
           <div class="list-row">
@@ -378,14 +572,18 @@
         <button
           type="button"
           class="btn btn-primary action-trigger"
-          disabled={actionBusy || kiosk || (!canEdit && !item.widget?.allow_viewers)}
+          disabled={actionBusy || kiosk || inEditWrapper || (!canEdit && !item.widget?.allow_viewers)}
           onclick={requestTriggerAction}
         >
           {actionBusy ? "Running..." : String(wData.label || item.widget?.options?.label || "Trigger")}
         </button>
         {#if wData.status_host}
-          <span class="pill-mini" class:up={wData.online === true}>
-            {wData.online ? `Online (${wData.latency_ms ?? 0}ms)` : "Offline"}
+          <span
+            class="pill-mini"
+            class:up={wData.online === true}
+            title={lastUpdatedAt ? formatRelativeAge(lastUpdatedAt, nowTick, "Checked") : ""}
+          >
+            {wData.online ? `Online (${wData.latency_ms ?? 0}ms)` : "Offline"}{lastUpdatedAt ? ` · ${formatRelativeAge(lastUpdatedAt, nowTick, "checked")}` : ""}
           </span>
         {/if}
         {#if actionFeedback}
@@ -393,14 +591,17 @@
         {/if}
       </div>
     {:else if wType === "iframe"}
-      {@const frameURL = String(wData.url || item.widget?.url || "")}
+      {@const rawFrameURL = String(wData.url || item.widget?.url || "")}
+      {@const frameURL = safeHref(rawFrameURL)}
       {@const frameH = Number(wData.height_px || 240)}
       <div class="iframe-wrap">
         <div class="iframe-bar">
           <span class="mono iframe-host">{frameURL}</span>
           <div style="display:flex;gap:6px;">
             <button type="button" class="btn btn-ghost iframe-btn" onclick={() => (iframeLightbox = true)}>Expand</button>
-            <a class="btn btn-ghost iframe-btn" href={frameURL} target="_blank" rel="noopener noreferrer">Open ↗</a>
+            {#if frameURL}
+              <a class="btn btn-ghost iframe-btn" href={frameURL} target="_blank" rel="noopener noreferrer">Open ↗</a>
+            {/if}
           </div>
         </div>
         {#if frameURL}
@@ -415,10 +616,11 @@
         {/if}
       </div>
     {:else if wType === "meme"}
+      {@const memeImg = appendKioskToken(String(wData.image_url || ""))}
       <div class="meme-box">
-        {#if wData.image_url}
+        {#if memeImg}
           <button class="meme-thumb-btn" onclick={() => (lightboxOpen = true)} aria-label="Open full meme in lightbox">
-            <img class="meme-thumb" src={String(wData.image_url)} alt={String(wData.title || "Meme")} loading="lazy" />
+            <img class="meme-thumb" src={memeImg} alt={String(wData.title || "Meme")} loading="lazy" />
           </button>
         {:else}
           <div class="meme-placeholder">Meme preview ready (connect or click Refresh)</div>
@@ -431,13 +633,25 @@
     {:else if wType === "rss" && Array.isArray(wData.items)}
       <div class="list-compact">
         {#each (wData.items as Array<{ title: string; link: string }>).slice(0, 4) as entry}
-          <a class="list-link" href={entry.link} target="_blank" rel="noopener noreferrer">{entry.title}</a>
+          {@const entryHref = safeHref(entry.link)}
+          {#if entryHref}
+            <a class="list-link" href={entryHref} target="_blank" rel="noopener noreferrer">{entry.title}</a>
+          {:else}
+            <span class="list-link">{entry.title}</span>
+          {/if}
         {/each}
       </div>
     {:else if wType === "releases" && Array.isArray(wData.releases)}
       <div class="list-compact">
         {#each (wData.releases as Array<{ tag_name: string; html_url: string }>).slice(0, 4) as rel}
-          <a class="list-link mono" href={rel.html_url} target="_blank" rel="noopener noreferrer">{rel.tag_name}</a>
+          {@const relHref = safeHref(rel.html_url)}
+          {#if relHref}
+            <a class="list-link mono" href={relHref} target="_blank" rel="noopener noreferrer">{rel.tag_name}</a>
+          {:else}
+            <span class="list-link mono">{rel.tag_name}</span>
+          {/if}
+        {:else}
+          <span class="m-lbl">No releases published yet</span>
         {/each}
       </div>
     {:else if wType === "weather" && wData.current}
@@ -467,19 +681,36 @@
     {/if}
   {/snippet}
 
+  {#snippet widgetError(raw: string)}
+    {@const e = describeError(raw)}
+    <div class="w-error">
+      <strong>{e.title}</strong>
+      <span>{e.hint}</span>
+      {#if !previewMode}
+        <div class="w-error-acts">
+          <button type="button" class="btn btn-secondary" onclick={() => loadWidget(true)}>Retry</button>
+          {#if onFix && e.fixable}
+            <button type="button" class="btn btn-secondary" onclick={() => onFix(item.id)}>Fix</button>
+          {/if}
+        </div>
+      {/if}
+      <details>
+        <summary>Technical details</summary>
+        <code class="mono">{raw}</code>
+      </details>
+    </div>
+  {/snippet}
+
   {#if item.widget}
     {#if effectiveLoading && !effectiveData}
       <div class="skeleton-row">
         <div class="skeleton" style="height:18px;width:45%"></div>
         <div class="skeleton" style="height:14px;width:70%"></div>
       </div>
+    {:else if inEditWrapper && effectiveError === "Widget not found"}
+      <p class="w-unsaved">Data appears after you save.</p>
     {:else if effectiveError && !effectiveData}
-      <div class="w-error">
-        <span>{effectiveError}</span>
-        {#if !previewMode}
-          <button class="btn btn-secondary" onclick={() => loadWidget(true)}>Retry</button>
-        {/if}
-      </div>
+      {@render widgetError(effectiveError)}
     {:else if effectiveData}
       {#if item.widget.type === "tabs" && Array.isArray(effectiveData.tabs)}
         {@const tabsMeta = effectiveData.tabs as Array<{ label: string; type: string }>}
@@ -498,7 +729,7 @@
           {/each}
         </div>
         {#if effectiveData.tab_error}
-          <div class="w-error"><span>{String(effectiveData.tab_error)}</span></div>
+          {@render widgetError(String(effectiveData.tab_error))}
         {:else if effectiveData.tab_data}
           {@render widgetBody(String(effectiveData.tab_type || ""), effectiveData.tab_data as Record<string, any>)}
         {/if}
@@ -506,6 +737,10 @@
         {@render widgetBody(item.widget.type, effectiveData)}
       {/if}
     {/if}
+  {/if}
+
+  {#if stale && lastUpdatedAt > 0 && effectiveData && !isButtonStyle}
+    <div class="m-lbl stale-age">{formatRelativeAge(lastUpdatedAt, nowTick)}</div>
   {/if}
 
   {#if actionFeedback && item.widget?.type !== "action"}
@@ -528,15 +763,15 @@
 
 {#if lightboxOpen && item.widget?.type === "meme" && effectiveData}
   <div class="lightbox-backdrop" role="dialog" aria-modal="true" aria-label="Meme Lightbox">
-    <div class="card lightbox-panel">
+    <div class="card lightbox-panel" bind:this={lightboxPanelEl} tabindex="-1">
       <div class="lightbox-head">
         <div>
           <strong>{effectiveData.title || "Meme"}</strong>
           <span class="m-lbl" style="margin-left:8px;">{effectiveData.source}</span>
         </div>
         <div style="display:flex;gap:8px;align-items:center;">
-          {#if effectiveData.post_url}
-            <a class="btn btn-secondary" href={String(effectiveData.post_url)} target="_blank" rel="noopener noreferrer">Source</a>
+          {#if safeHref(String(effectiveData.post_url || ""))}
+            <a class="btn btn-secondary" href={safeHref(String(effectiveData.post_url || ""))} target="_blank" rel="noopener noreferrer">Source</a>
           {/if}
           {#if !kiosk && !previewMode}
             <button class="btn btn-secondary" disabled={memeCooldown} onclick={nextMeme}>
@@ -547,14 +782,14 @@
         </div>
       </div>
       <div class="lightbox-body">
-        <img src={String(effectiveData.image_url || "")} alt={String(effectiveData.title || "Meme")} />
+        <img src={appendKioskToken(String(effectiveData.image_url || ""))} alt={String(effectiveData.title || "Meme")} />
       </div>
     </div>
   </div>
 {/if}
 
 {#if iframeLightbox && item.widget?.type === "iframe"}
-  {@const frameURL = String(effectiveData?.url || item.widget.url || "")}
+  {@const frameURL = safeHref(String(effectiveData?.url || item.widget.url || ""))}
   <div class="lightbox-backdrop" role="dialog" aria-modal="true" aria-label={item.name}>
     <div class="card lightbox-panel" style="width:92vw;height:88vh;">
       <div class="lightbox-head">
@@ -813,13 +1048,42 @@
     flex-direction: column;
     gap: 6px;
   }
+  .w-unsaved {
+    margin: 0;
+    font-size: 12px;
+    color: var(--haze);
+  }
   .w-error {
     display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 8px;
+    flex-direction: column;
+    gap: 4px;
     font-size: 12px;
+    color: var(--mist);
+  }
+  .w-error strong {
     color: var(--adrift-text);
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .w-error-acts {
+    display: flex;
+    gap: 6px;
+    margin-top: 4px;
+  }
+  .w-error details {
+    color: var(--haze);
+  }
+  .w-error summary {
+    cursor: pointer;
+  }
+  .w-error code {
+    display: block;
+    overflow-wrap: anywhere;
+  }
+  .stale-age {
+    margin-top: auto;
+    text-align: right;
+    color: var(--signal);
   }
   .list-compact {
     display: flex;

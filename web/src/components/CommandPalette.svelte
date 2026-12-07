@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, type BoardPayload, type BoardSummary, type ItemConfig } from "../lib/api";
+  import { api, safeHref, type BoardPayload, type BoardSummary, type ItemConfig } from "../lib/api";
 
   interface Props {
     boards: BoardSummary[];
@@ -30,12 +30,15 @@
   let inputEl = $state<HTMLInputElement | null>(null);
   let feedback = $state("");
   let activeIdx = $state(0);
+  let pendingConfirm = $state<PaletteCommand | null>(null);
 
   interface PaletteCommand {
     id: string;
     label: string;
     hint: string;
     kind: string;
+    confirm?: boolean;
+    confirmText?: string;
     run: () => void;
   }
 
@@ -57,6 +60,8 @@
           label: `Run: ${it.name}`,
           hint: it.widget.type === "action" ? String(it.widget.options?.mode || "action").toUpperCase() : "Home Assistant",
           kind: "Action",
+          confirm: Boolean(it.widget.confirm),
+          confirmText: it.widget.confirm_text || `Execute action on ${it.name}?`,
           run: async () => {
             try {
               const res = await api<{ message?: string; action?: string }>(
@@ -72,14 +77,15 @@
           },
         });
       }
-      if (it.href) {
+      const targetHref = safeHref(it.href);
+      if (targetHref) {
         list.push({
           id: `open-${it.id}`,
           label: it.name,
-          hint: it.description || it.href,
+          hint: it.description || targetHref,
           kind: "Open",
           run: () => {
-            window.open(it.href, "_blank", "noopener,noreferrer");
+            window.open(targetHref, "_blank", "noopener,noreferrer");
             onClose();
           },
         });
@@ -128,7 +134,32 @@
       .slice(0, 14);
   });
 
+  function triggerCommand(cmd: PaletteCommand) {
+    if (cmd.confirm) {
+      pendingConfirm = cmd;
+      return;
+    }
+    cmd.run();
+  }
+
+  function confirmPending() {
+    if (!pendingConfirm) return;
+    const cmd = pendingConfirm;
+    pendingConfirm = null;
+    cmd.run();
+  }
+
   function onKey(ev: KeyboardEvent) {
+    if (pendingConfirm) {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        pendingConfirm = null;
+      } else if (ev.key === "Enter") {
+        ev.preventDefault();
+        confirmPending();
+      }
+      return;
+    }
     if (ev.key === "Escape") {
       ev.preventDefault();
       onClose();
@@ -140,7 +171,7 @@
       activeIdx = Math.max(0, activeIdx - 1);
     } else if (ev.key === "Enter" && commands[activeIdx]) {
       ev.preventDefault();
-      commands[activeIdx].run();
+      triggerCommand(commands[activeIdx]);
     }
   }
 
@@ -161,6 +192,15 @@
       />
       <button type="button" class="btn btn-ghost" onclick={onClose}>Esc</button>
     </div>
+    {#if pendingConfirm}
+      <div class="pal-fb" style="display:flex;justify-content:space-between;align-items:center;gap:10px;background:var(--adrift-wash);color:var(--foam);">
+        <span>{pendingConfirm.confirmText || `Confirm ${pendingConfirm.label}?`}</span>
+        <span style="display:flex;gap:6px;">
+          <button type="button" class="btn btn-ghost" onclick={() => (pendingConfirm = null)}>Cancel</button>
+          <button type="button" class="btn btn-primary" onclick={confirmPending}>Run</button>
+        </span>
+      </div>
+    {/if}
     {#if feedback}
       <div class="pal-fb">{feedback}</div>
     {/if}
@@ -171,7 +211,7 @@
           class="pal-row"
           class:active={idx === activeIdx}
           onmouseenter={() => (activeIdx = idx)}
-          onclick={cmd.run}
+          onclick={() => triggerCommand(cmd)}
         >
           <div class="pal-main">
             <strong>{cmd.label}</strong>

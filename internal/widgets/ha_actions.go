@@ -54,19 +54,26 @@ func resolveHARequest(cfg *config.DeckConfig, w *config.WidgetConfig, secrets *c
 	}
 	rawURL := ""
 	rawTok := ""
+	var resolvedGlobalURL string
 	if ha != nil {
 		rawURL = ha.URL
 		rawTok = ha.Token
+		resolvedGlobalURL, _ = config.InterpolateString(ha.URL, secrets, nil)
 	}
-	if w != nil {
-		if strings.TrimSpace(w.URL) != "" {
-			rawURL = w.URL
-		}
-		if strings.TrimSpace(w.Token) != "" {
-			rawTok = w.Token
-		}
+	hasWidgetURLOverride := w != nil && strings.TrimSpace(w.URL) != ""
+	hasWidgetTok := w != nil && strings.TrimSpace(w.Token) != ""
+	if hasWidgetURLOverride {
+		rawURL = w.URL
+	}
+	if hasWidgetTok {
+		rawTok = w.Token
 	}
 	resolvedURL, m1 := config.InterpolateString(rawURL, secrets, nil)
+	if hasWidgetURLOverride && !hasWidgetTok {
+		if resolvedGlobalURL == "" || !sameOrigin(resolvedURL, resolvedGlobalURL) {
+			return "", "", nil, errors.New("custom Home Assistant URL cannot reuse the global Home Assistant token")
+		}
+	}
 	resolvedTok, m2 := config.InterpolateString(rawTok, secrets, nil)
 	if len(m1)+len(m2) > 0 {
 		return "", "", nil, fmt.Errorf("missing secret/env: %s", strings.Join(append(m1, m2...), ", "))
@@ -242,10 +249,27 @@ func (s *Service) fetchHomeAssistantState(ctx context.Context, cfg *config.DeckC
 
 // ExecuteWidgetAction triggers a server-side action for `home-assistant` or `action` (webhook/wol) widgets.
 func (s *Service) ExecuteWidgetAction(ctx context.Context, cfg *config.DeckConfig, secrets *config.Secrets, boardSlug string, item *config.ItemConfig) (map[string]any, error) {
+	return s.ExecuteWidgetActionTab(ctx, cfg, secrets, boardSlug, item, 0)
+}
+
+// ExecuteWidgetActionTab triggers a server-side action, resolving child tab actions when item.Widget.Type == "tabs".
+func (s *Service) ExecuteWidgetActionTab(ctx context.Context, cfg *config.DeckConfig, secrets *config.Secrets, boardSlug string, item *config.ItemConfig, tabIdx int) (map[string]any, error) {
 	if item == nil || item.Widget == nil {
 		return nil, errors.New("widget has no action")
 	}
 	w := item.Widget
+	if w.Type == "tabs" {
+		if len(w.Tabs) == 0 {
+			return nil, errors.New("tab stack has no widgets")
+		}
+		if tabIdx < 0 || tabIdx >= len(w.Tabs) {
+			tabIdx = 0
+		}
+		childW := w.Tabs[tabIdx].Widget
+		childItem := *item
+		childItem.Widget = &childW
+		return s.ExecuteWidgetActionTab(ctx, cfg, secrets, boardSlug, &childItem, 0)
+	}
 	switch w.Type {
 	case "home-assistant":
 		return s.execHAAction(ctx, cfg, secrets, boardSlug, item)

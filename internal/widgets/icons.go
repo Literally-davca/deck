@@ -19,9 +19,10 @@ import (
 const MaxIconUploadBytes = 512 * 1024
 
 var (
+	ErrIconNotFound = errors.New("icon not found")
 	safeIconNameRe  = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	safeMDINameRe   = regexp.MustCompile(`^[a-z0-9-]+$`)
-	svgDangerousRe  = regexp.MustCompile(`(?is)<\s*(script|foreignObject|iframe|object|embed)\b|javascript:|vbscript:|\son[a-z]+\s*=`)
+	svgDangerousRe  = regexp.MustCompile(`(?is)<\s*!(?:doctype|entity)\b|<\s*(script|foreignObject|iframe|object|embed)\b|javascript:|vbscript:|data:text/html|(?:[\s/]|^)on[a-z]+\s*=`)
 )
 
 // IconInfo describes an icon stored in <dataDir>/icons/.
@@ -210,6 +211,9 @@ func (s *Service) DeleteCustomIcon(name string) error {
 	}
 	p := filepath.Join(s.dataDir, "icons", clean)
 	if err := os.Remove(p); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ErrIconNotFound
+		}
 		return err
 	}
 	return nil
@@ -221,7 +225,7 @@ func validateSVGBytes(raw []byte) error {
 		return errors.New("invalid SVG: missing <svg> element")
 	}
 	if svgDangerousRe.Match(raw) {
-		return errors.New("SVG rejected: active scripts, event handlers, and foreignObject are disallowed")
+		return errors.New("SVG rejected: DOCTYPE/ENTITY declarations, active scripts, event handlers, and foreignObject are disallowed")
 	}
 	return nil
 }

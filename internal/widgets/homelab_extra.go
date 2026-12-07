@@ -40,8 +40,10 @@ func (s *Service) evalProxmox(ctx context.Context, boardSlug, itemID string, w *
 		req.Header.Set("Accept", "application/json")
 		if strings.TrimSpace(tok) != "" {
 			val := strings.TrimSpace(tok)
-			if !strings.HasPrefix(strings.ToUpper(val), "PVEAPITOKEN=") {
-				val = "PVEAPITOKEN=" + val
+			if strings.HasPrefix(strings.ToUpper(val), "PVEAPITOKEN=") {
+				val = "PVEAPIToken=" + val[len("PVEAPITOKEN="):]
+			} else {
+				val = "PVEAPIToken=" + val
 			}
 			req.Header.Set("Authorization", val)
 		}
@@ -150,10 +152,11 @@ func (s *Service) evalTailscale(ctx context.Context, boardSlug, itemID string, w
 		}
 		var parsed struct {
 			Devices []struct {
-				Hostname  string   `json:"hostname"`
-				Name      string   `json:"name"`
-				Addresses []string `json:"addresses"`
-				LastSeen  string   `json:"lastSeen"`
+				Hostname           string   `json:"hostname"`
+				Name               string   `json:"name"`
+				Addresses          []string `json:"addresses"`
+				LastSeen           string   `json:"lastSeen"`
+				ConnectedToControl *bool    `json:"connectedToControl"`
 			} `json:"devices"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
@@ -168,8 +171,13 @@ func (s *Service) evalTailscale(ctx context.Context, boardSlug, itemID string, w
 		online := 0
 		rows := make([]devRow, 0, len(parsed.Devices))
 		for _, d := range parsed.Devices {
-			t, _ := time.Parse(time.RFC3339, d.LastSeen)
-			isUp := !t.IsZero() && now.Sub(t) <= 5*time.Minute
+			var isUp bool
+			if d.ConnectedToControl != nil {
+				isUp = *d.ConnectedToControl
+			} else {
+				t, _ := time.Parse(time.RFC3339, d.LastSeen)
+				isUp = !t.IsZero() && now.Sub(t) <= 5*time.Minute
+			}
 			if isUp {
 				online++
 			}

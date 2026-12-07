@@ -17,24 +17,24 @@ import (
 )
 
 const (
-	MaxUploadBytes       = 25 * 1024 * 1024 // 25 MiB upload limit
-	MaxZipEntries        = 100
-	MaxZipUncompressed   = 50 * 1024 * 1024 // 50 MiB zip-bomb limit
+	MaxUploadBytes     = 25 * 1024 * 1024 // 25 MiB upload limit
+	MaxZipEntries      = 100
+	MaxZipUncompressed = 50 * 1024 * 1024 // 50 MiB zip-bomb limit
 )
 
 var slugSanitizeRe = regexp.MustCompile(`[^a-z0-9_-]+`)
 
 // Report summarizes dry-run findings before writing anything to disk.
 type Report struct {
-	Source          string   `json:"source"`
-	DetectedBoards  int      `json:"detected_boards"`
-	ImportedGroups  int      `json:"imported_groups"`
-	ImportedItems   int      `json:"imported_items"`
+	Source           string   `json:"source"`
+	DetectedBoards   int      `json:"detected_boards"`
+	ImportedGroups   int      `json:"imported_groups"`
+	ImportedItems    int      `json:"imported_items"`
 	ExtractedSecrets []string `json:"extracted_secrets,omitempty"`
-	MissingSecrets  []string `json:"missing_secrets,omitempty"`
-	Unsupported     []string `json:"unsupported,omitempty"`
-	Warnings        []string `json:"warnings,omitempty"`
-	PreviewYAML     string   `json:"preview_yaml"`
+	MissingSecrets   []string `json:"missing_secrets,omitempty"`
+	Unsupported      []string `json:"unsupported,omitempty"`
+	Warnings         []string `json:"warnings,omitempty"`
+	PreviewYAML      string   `json:"preview_yaml"`
 }
 
 // Result holds the parsed intermediate DeckConfig, extracted secrets, optional custom CSS, and Dry-Run report.
@@ -142,7 +142,48 @@ func ApplyResult(mgr *config.Manager, res *Result, mode string) (*config.Snapsho
 			importedGroups = append(importedGroups, b.Groups...)
 		}
 	}
-	mergedGroups = append(mergedGroups, importedGroups...)
+	// Deduplicate merged items against existing board items by ID or normalized href.
+	seenIDs := map[string]bool{}
+	seenHrefs := map[string]bool{}
+	groupByName := map[string]int{}
+	for gi, g := range mergedGroups {
+		groupByName[strings.ToLower(strings.TrimSpace(g.Name))] = gi
+		for _, it := range g.Items {
+			if it.ID != "" {
+				seenIDs[it.ID] = true
+			}
+			if h := strings.TrimRight(strings.ToLower(strings.TrimSpace(it.Href)), "/"); h != "" {
+				seenHrefs[h] = true
+			}
+		}
+	}
+	for _, ig := range importedGroups {
+		var freshItems []config.ItemConfig
+		for _, it := range ig.Items {
+			hk := strings.TrimRight(strings.ToLower(strings.TrimSpace(it.Href)), "/")
+			if (it.ID != "" && seenIDs[it.ID]) || (hk != "" && seenHrefs[hk]) {
+				continue
+			}
+			if it.ID != "" {
+				seenIDs[it.ID] = true
+			}
+			if hk != "" {
+				seenHrefs[hk] = true
+			}
+			freshItems = append(freshItems, it)
+		}
+		if len(freshItems) == 0 {
+			continue
+		}
+		gk := strings.ToLower(strings.TrimSpace(ig.Name))
+		if existingIdx, ok := groupByName[gk]; ok {
+			mergedGroups[existingIdx].Items = append(mergedGroups[existingIdx].Items, freshItems...)
+		} else {
+			ig.Items = freshItems
+			groupByName[gk] = len(mergedGroups)
+			mergedGroups = append(mergedGroups, ig)
+		}
+	}
 	return mgr.ApplyBoardGroups(targetSlug, snap.Revision, mergedGroups)
 }
 
@@ -223,6 +264,7 @@ func marshalWithComments(cfg *config.DeckConfig, unsupported []string) ([]byte, 
 	}
 	var head strings.Builder
 	head.WriteString("# Imported into Deck\n")
+	head.WriteString(config.BoardYAMLDocsComment)
 	for _, u := range unsupported {
 		head.WriteString("# imported: unsupported widget " + u + "\n")
 	}
@@ -257,6 +299,15 @@ func sanitizeKey(s string) string {
 	return s
 }
 
+func sanitizeItemsHref(items []config.ItemConfig, warnings *[]string) {
+	for i := range items {
+		if items[i].Href != "" && !config.IsSafeHref(items[i].Href) {
+			*warnings = append(*warnings, fmt.Sprintf("stripped unsafe href on imported item %q", items[i].Name))
+			items[i].Href = ""
+		}
+	}
+}
+
 func finalizeResult(src string, cfg *config.DeckConfig, secrets map[string]string, customCSS string, unsupported, warnings []string) (*Result, error) {
 	if cfg.Version == 0 {
 		cfg.Version = 1
@@ -266,6 +317,19 @@ func finalizeResult(src string, cfg *config.DeckConfig, secrets map[string]strin
 	}
 	if cfg.Auth.Mode == "" {
 		cfg.Auth.Mode = "edit-only"
+	}
+	sanitizeItemsHref(cfg.Items, &warnings)
+	for gi := range cfg.Groups {
+		sanitizeItemsHref(cfg.Groups[gi].Items, &warnings)
+	}
+	for _, brd := range cfg.Boards {
+		if brd == nil {
+			continue
+		}
+		sanitizeItemsHref(brd.Items, &warnings)
+		for gi := range brd.Groups {
+			sanitizeItemsHref(brd.Groups[gi].Items, &warnings)
+		}
 	}
 	b, err := marshalWithComments(cfg, unsupported)
 	if err != nil {

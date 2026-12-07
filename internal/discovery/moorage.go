@@ -92,7 +92,7 @@ func FetchMoorageSummary(ctx context.Context, socketPath, baseURL, token string)
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return MoorageSummary{}, err
+		return MoorageSummary{}, errors.New("moorage " + SanitizeDiscoveryError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
@@ -103,7 +103,7 @@ func FetchMoorageSummary(ctx context.Context, socketPath, baseURL, token string)
 	}
 	var out MoorageSummary
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&out); err != nil {
-		return MoorageSummary{}, err
+		return MoorageSummary{}, errors.New("moorage " + SanitizeDiscoveryError(err))
 	}
 	return out, nil
 }

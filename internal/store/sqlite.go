@@ -53,9 +53,21 @@ func (d *DB) Open() (*sql.DB, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	_ = os.Chmod(dbPath, 0o600)
+	_ = dbPath
 	d.db = db
+	d.TightenPermissions()
 	return d.db, nil
+}
+
+// TightenPermissions enforces 0600 mode on deck.db and its -wal/-shm sidecar files.
+func (d *DB) TightenPermissions() {
+	if d == nil || d.dataDir == "" {
+		return
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		p := filepath.Join(d.dataDir, "deck.db"+suffix)
+		_ = os.Chmod(p, 0o600)
+	}
 }
 
 // Close closes the underlying SQLite handle if opened.
@@ -63,10 +75,12 @@ func (d *DB) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.db == nil {
+		d.TightenPermissions()
 		return nil
 	}
 	err := d.db.Close()
 	d.db = nil
+	d.TightenPermissions()
 	return err
 }
 
@@ -178,6 +192,7 @@ func (d *DB) AddPersonalBookmark(ctx context.Context, b BookmarkRecord) error {
 	}
 	_, err = db.ExecContext(ctx, `INSERT INTO personal_bookmarks (id, username, title, href, icon, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		b.ID, b.Username, b.Title, b.Href, b.Icon, b.SortOrder, b.CreatedAt)
+	d.TightenPermissions()
 	return err
 }
 

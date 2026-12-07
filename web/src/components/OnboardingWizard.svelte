@@ -3,10 +3,11 @@
 
   interface Props {
     needsSetupToken: boolean;
+    recoveryMode?: boolean;
     onComplete: () => void;
   }
 
-  let { needsSetupToken, onComplete }: Props = $props();
+  let { needsSetupToken, recoveryMode = false, onComplete }: Props = $props();
 
   let setupToken = $state("");
   let title = $state("Deck");
@@ -18,6 +19,7 @@
   let busy = $state(false);
 
   $effect(() => {
+    if (recoveryMode) return;
     document.documentElement.setAttribute("data-preset", preset);
     const resolved = mode === "system" ? (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : mode;
     document.documentElement.setAttribute("data-mode", resolved);
@@ -28,17 +30,24 @@
     busy = true;
     errorMsg = "";
     try {
-      const theme: ThemeConfig = { preset, mode };
-      await api("/api/setup", {
-        method: "POST",
-        body: JSON.stringify({
-          setup_token: setupToken,
-          title,
-          auth_mode: authMode,
-          password,
-          theme,
-        }),
-      });
+      if (recoveryMode) {
+        await api("/api/auth/recover", {
+          method: "POST",
+          body: JSON.stringify({ setup_token: setupToken, password }),
+        });
+      } else {
+        const theme: ThemeConfig = { preset, mode };
+        await api("/api/setup", {
+          method: "POST",
+          body: JSON.stringify({
+            setup_token: setupToken,
+            title,
+            auth_mode: authMode,
+            password,
+            theme,
+          }),
+        });
+      }
       onComplete();
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : "Setup failed";
@@ -53,18 +62,19 @@
     <div class="setup-head">
       <img src="/favicon.svg" alt="" width="36" height="36" style="border-radius:9px;display:block;flex-shrink:0;" />
       <div>
-        <h1>Welcome to Deck</h1>
-        <p>Fast, RAM-friendly service dashboard with lossless YAML + Drag & Drop.</p>
+        <h1>{recoveryMode ? "Reset Admin Password" : "Welcome to Deck"}</h1>
+        <p>{recoveryMode ? "DECK_RESET_AUTH cleared the previous password hash. Set a new admin password below." : "Fast, RAM-friendly service dashboard with lossless YAML + Drag & Drop."}</p>
       </div>
     </div>
 
     {#if needsSetupToken}
       <label class="field">
-        <span>One-time Setup Token (check server stdout)</span>
-        <input class="input mono" bind:value={setupToken} required placeholder="Paste bootstrap token..." />
+        <span>{recoveryMode ? "One-time Recovery Token (check server stdout)" : "One-time Setup Token (check server stdout)"}</span>
+        <input class="input mono" bind:value={setupToken} required placeholder="Paste token..." />
       </label>
     {/if}
 
+    {#if !recoveryMode}
     <label class="field">
       <span>Dashboard Title</span>
       <input class="input" bind:value={title} required />
@@ -87,14 +97,16 @@
         </button>
       </div>
     </div>
+    {/if}
 
-    {#if authMode !== "none"}
+    {#if recoveryMode || authMode !== "none"}
       <label class="field">
-        <span>Admin Password (min 8 chars)</span>
+        <span>{recoveryMode ? "New Admin Password (min 8 chars)" : "Admin Password (min 8 chars)"}</span>
         <input class="input" type="password" bind:value={password} minlength="8" required />
       </label>
     {/if}
 
+    {#if !recoveryMode}
     <div class="field">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
         <span>Visual Preset & Interactive Live Preview</span>
@@ -171,6 +183,7 @@
         </div>
       </div>
     </div>
+    {/if}
 
     {#if errorMsg}
       <div class="err-box">{errorMsg}</div>
@@ -178,7 +191,7 @@
 
     <div class="setup-foot">
       <button class="btn btn-primary" type="submit" disabled={busy}>
-        {busy ? "Initializing..." : "Create deck.yaml & Launch"}
+        {busy ? "Saving..." : recoveryMode ? "Save New Admin Password" : "Create deck.yaml & Launch"}
       </button>
     </div>
   </form>

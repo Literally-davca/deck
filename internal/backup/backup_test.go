@@ -39,4 +39,37 @@ func TestEncryptedBackupExportAndRestore(t *testing.T) {
 	if err != nil || sec.Keys["api_tok"] != "top-secret-token" {
 		t.Fatalf("expected decrypted secret restored, got %+v err=%v", sec, err)
 	}
+
+	// C10: Invalid bundle restore MUST leave existing live deck.yaml and custom.css untouched.
+	badSrc := t.TempDir()
+	_ = os.WriteFile(filepath.Join(badSrc, "deck.yaml"), []byte("version: 1\ncols: 999\ngroups: []\n"), 0o640)
+	_ = os.WriteFile(filepath.Join(badSrc, "custom.css"), []byte("/* tampered css */\n"), 0o640)
+	badBundle, err := ExportBundle(badSrc, "")
+	if err != nil {
+		t.Fatalf("ExportBundle bad: %v", err)
+	}
+	if _, err := RestoreBundle(mgr, badBundle, ""); err == nil {
+		t.Fatal("expected invalid backup bundle restore to fail")
+	}
+	afterDeck, _ := os.ReadFile(filepath.Join(dstDir, "deck.yaml"))
+	afterCSS, _ := os.ReadFile(filepath.Join(dstDir, "custom.css"))
+	if !stringsContains(string(afterDeck), "Original") {
+		t.Fatalf("C10 regression: existing deck.yaml overwritten by invalid restore: %s", string(afterDeck))
+	}
+	if string(afterCSS) != "/* custom */\n" {
+		t.Fatalf("C10 regression: existing custom.css overwritten by invalid restore: %q", string(afterCSS))
+	}
+}
+
+func stringsContains(s, sub string) bool {
+	return len(s) >= len(sub) && (s == sub || indexStr(s, sub) >= 0)
+}
+
+func indexStr(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
 }

@@ -44,6 +44,7 @@ var (
 	ErrInvalidCredentials = errors.New("invalid username or password")
 	ErrRateLimited        = errors.New("too many failed sign-in attempts, please wait 5 minutes")
 	ErrLastAdmin          = errors.New("cannot remove or demote the last admin user")
+	ErrUserExists         = errors.New("user already exists")
 )
 
 type statelessTokenPayload struct {
@@ -69,6 +70,7 @@ type Service struct {
 	bootstrapToken string
 	fails          map[string]*failBucket
 	sessionTTL     time.Duration
+	argonSem       chan struct{}
 }
 
 // NewService initializes the auth service.
@@ -78,14 +80,40 @@ func NewService(cfgMgr *config.Manager, db *store.DB) *Service {
 		db:         db,
 		fails:      map[string]*failBucket{},
 		sessionTTL: 7 * 24 * time.Hour,
+		argonSem:   make(chan struct{}, 4),
 	}
 }
 
-// EnsureBootstrapToken generates a one-time setup token when deck.yaml is missing and Deck listens beyond loopback.
+// NeedsPasswordRecovery reports true when deck.yaml exists with auth enabled,
+// secrets.yaml has no password_hash (e.g. after DECK_RESET_AUTH=true), and no SQLite admin exists.
+func (s *Service) NeedsPasswordRecovery() bool {
+	if s.cfgMgr == nil || !s.cfgMgr.Exists() {
+		return false
+	}
+	snap := s.cfgMgr.Snapshot()
+	if snap == nil || snap.Config == nil || strings.EqualFold(snap.Config.Auth.Mode, "none") {
+		return false
+	}
+	sec, err := config.LoadSecrets(s.cfgMgr.DataDir())
+	if err == nil && sec.PasswordHash != "" {
+		return false
+	}
+	if s.db != nil && s.db.Exists() {
+		if db, err := s.db.Open(); err == nil {
+			var count int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM users WHERE role = 'admin'`).Scan(&count); err == nil && count > 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// EnsureBootstrapToken generates a one-time setup or password-recovery token when needed.
 func (s *Service) EnsureBootstrapToken(listenAddr string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cfgMgr.Exists() {
+	if s.cfgMgr.Exists() && !s.NeedsPasswordRecovery() {
 		s.bootstrapToken = ""
 		return ""
 	}
@@ -218,9 +246,45 @@ func (s *Service) ClearFailures(clientIP string) {
 	delete(s.fails, clientIP)
 }
 
+// consumeLoginAttempt atomically checks and records an attempt before running Argon2 so parallel bursts cannot bypass rate limiting or exhaust RAM.
+func (s *Service) consumeLoginAttempt(clientIP string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	b := s.fails[clientIP]
+	if b == nil {
+		b = &failBucket{}
+		s.fails[clientIP] = b
+	}
+	var kept []time.Time
+	for _, ts := range b.attempts {
+		if now.Sub(ts) < rateLimitWindow {
+			kept = append(kept, ts)
+		}
+	}
+	b.attempts = kept
+	if len(kept) >= rateLimitMax {
+		return ErrRateLimited
+	}
+	b.attempts = append(b.attempts, now)
+	return nil
+}
+
+func (s *Service) verifyPasswordBounded(ctx context.Context, password, hash string) (bool, error) {
+	if s.argonSem != nil {
+		select {
+		case s.argonSem <- struct{}{}:
+			defer func() { <-s.argonSem }()
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+	return VerifyPassword(password, hash)
+}
+
 // AuthenticatePassword verifies either single-admin secrets.yaml password or opt-in SQLite user password.
 func (s *Service) AuthenticatePassword(ctx context.Context, username, password, clientIP string) (Actor, error) {
-	if err := s.CheckRateLimit(clientIP); err != nil {
+	if err := s.consumeLoginAttempt(clientIP); err != nil {
 		return Actor{}, err
 	}
 	username = strings.TrimSpace(username)
@@ -235,7 +299,6 @@ func (s *Service) AuthenticatePassword(ctx context.Context, username, password, 
 				s.ClearFailures(clientIP)
 				return actor, nil
 			}
-			s.RecordFailure(clientIP)
 			return Actor{}, ErrInvalidCredentials
 		}
 	}
@@ -243,7 +306,7 @@ func (s *Service) AuthenticatePassword(ctx context.Context, username, password, 
 	// Fallback to single-admin hash in secrets.yaml.
 	sec, err := config.LoadSecrets(s.cfgMgr.DataDir())
 	if err == nil && sec.PasswordHash != "" && strings.EqualFold(username, "admin") {
-		ok, vErr := VerifyPassword(password, sec.PasswordHash)
+		ok, vErr := s.verifyPasswordBounded(ctx, password, sec.PasswordHash)
 		if vErr == nil && ok {
 			s.ClearFailures(clientIP)
 			return Actor{
@@ -251,12 +314,11 @@ func (s *Service) AuthenticatePassword(ctx context.Context, username, password, 
 				DisplayName:   "Admin",
 				Role:          RoleAdmin,
 				Authenticated: true,
-				AuthSource:    "local",
+				AuthSource:    "local-bootstrap",
 			}, nil
 		}
 	}
 
-	s.RecordFailure(clientIP)
 	return Actor{}, ErrInvalidCredentials
 }
 
@@ -274,7 +336,7 @@ func (s *Service) verifySQLiteUser(ctx context.Context, username, password strin
 	if err != nil || hash == "" {
 		return Actor{}, true, false
 	}
-	ok, err := VerifyPassword(password, hash)
+	ok, err := s.verifyPasswordBounded(ctx, password, hash)
 	if err != nil || !ok {
 		return Actor{}, true, false
 	}
@@ -290,7 +352,7 @@ func (s *Service) verifySQLiteUser(ctx context.Context, username, password strin
 	}, true, true
 }
 
-// IssueSession creates a stateless AES-GCM cookie (or SQLite-backed session ID when SQLite is active).
+// IssueSession creates a stateless AES-GCM cookie (or SQLite-backed session ID when backing user exists in SQLite).
 func (s *Service) IssueSession(ctx context.Context, w http.ResponseWriter, r *http.Request, actor Actor) error {
 	keyHex, err := config.EnsureSessionKey(s.cfgMgr.DataDir())
 	if err != nil {
@@ -307,11 +369,12 @@ func (s *Service) IssueSession(ctx context.Context, w http.ResponseWriter, r *ht
 	if s.db != nil && s.db.Exists() && actor.Subject != "" && actor.AuthSource == "local" {
 		sidBuf := make([]byte, 16)
 		_, _ = rand.Read(sidBuf)
-		sid = hex.EncodeToString(sidBuf)
+		candidate := hex.EncodeToString(sidBuf)
 		if db, err := s.db.Open(); err == nil {
-			// Ensure user exists if single-admin migrated; ignore foreign-key error for non-SQLite admin.
-			_, _ = db.ExecContext(ctx, `INSERT OR IGNORE INTO sessions (id, username, expires_at, created_at) VALUES (?, ?, ?, ?)`,
-				sid, actor.Subject, exp.UTC().Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339))
+			if _, execErr := db.ExecContext(ctx, `INSERT INTO sessions (id, username, expires_at, created_at) VALUES (?, ?, ?, ?)`,
+				candidate, actor.Subject, exp.UTC().Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339)); execErr == nil {
+				sid = candidate
+			}
 		}
 	}
 
@@ -394,25 +457,19 @@ func (s *Service) RotateSessionKey(ctx context.Context) error {
 
 // ResolveActor determines the caller Actor from Kiosk token, trusted forward-auth headers, or session cookie.
 func (s *Service) ResolveActor(r *http.Request, cfg *config.DeckConfig, secrets *config.Secrets) Actor {
-	// 1. Check forward-auth strictly from trusted proxy CIDRs.
+	// 1. Check forward-auth strictly from configured headers on trusted proxy CIDRs.
 	if cfg != nil && len(cfg.Auth.TrustedProxies) > 0 && isTrustedProxy(r.RemoteAddr, cfg.Auth.TrustedProxies) {
 		userHdr := cfg.Auth.ForwardAuthUserHeader
 		if userHdr == "" {
 			userHdr = "Remote-User"
 		}
 		user := strings.TrimSpace(r.Header.Get(userHdr))
-		if user == "" {
-			user = strings.TrimSpace(r.Header.Get("X-Authentik-Username"))
-		}
 		if user != "" {
 			grpHdr := cfg.Auth.ForwardAuthGroupsHeader
 			if grpHdr == "" {
 				grpHdr = "Remote-Groups"
 			}
 			rawGroups := r.Header.Get(grpHdr)
-			if rawGroups == "" {
-				rawGroups = r.Header.Get("X-Authentik-Groups")
-			}
 			groups := splitCSV(rawGroups)
 			role := deriveForwardAuthRole(user, groups, cfg)
 			return Actor{
@@ -501,8 +558,17 @@ func CheckCSRF(r *http.Request) bool {
 	return hdr != "" || strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "same-origin")
 }
 
-// CreateLocalUser creates a local user in opt-in SQLite (initializing deck.db only when called).
+// CreateLocalUser creates a new local user in opt-in SQLite (returning ErrUserExists on duplicate username).
 func (s *Service) CreateLocalUser(ctx context.Context, username, displayName, role, password string, groups []string) error {
+	return s.upsertLocalUser(ctx, username, displayName, role, password, groups, false)
+}
+
+// UpsertLocalUser updates an existing user or creates one when allowOverwrite is true.
+func (s *Service) UpsertLocalUser(ctx context.Context, username, displayName, role, password string, groups []string, allowOverwrite bool) error {
+	return s.upsertLocalUser(ctx, username, displayName, role, password, groups, allowOverwrite)
+}
+
+func (s *Service) upsertLocalUser(ctx context.Context, username, displayName, role, password string, groups []string, allowOverwrite bool) error {
 	username = strings.TrimSpace(username)
 	if username == "" {
 		return errors.New("username required")
@@ -523,11 +589,27 @@ func (s *Service) CreateLocalUser(ctx context.Context, username, displayName, ro
 		return err
 	}
 	gb, _ := json.Marshal(groups)
+	now := time.Now().UTC().Format(time.RFC3339)
+	if !allowOverwrite {
+		res, err := db.ExecContext(ctx,
+			`INSERT INTO users (username, display_name, role, groups_json, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(username) DO NOTHING`,
+			username, displayName, role, string(gb), hash, now)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrUserExists
+		}
+		s.db.TightenPermissions()
+		return nil
+	}
 	_, err = db.ExecContext(ctx,
 		`INSERT INTO users (username, display_name, role, groups_json, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(username) DO UPDATE SET display_name=excluded.display_name, role=excluded.role, groups_json=excluded.groups_json,
 		 password_hash=CASE WHEN excluded.password_hash != '' THEN excluded.password_hash ELSE users.password_hash END`,
-		username, displayName, role, string(gb), hash, time.Now().UTC().Format(time.RFC3339))
+		username, displayName, role, string(gb), hash, now)
+	s.db.TightenPermissions()
 	return err
 }
 
@@ -585,29 +667,39 @@ func (s *Service) DeleteLocalUser(ctx context.Context, username string) error {
 }
 
 func deriveForwardAuthRole(user string, groups []string, cfg *config.DeckConfig) string {
-	for _, g := range groups {
-		if strings.EqualFold(g, "admin") || strings.EqualFold(g, "admins") || strings.EqualFold(g, "deck-admins") {
+	matchRuleList := func(candidates []string) bool {
+		for _, cand := range candidates {
+			cand = strings.TrimSpace(cand)
+			if cand == "" {
+				continue
+			}
+			if cand == user || cand == "user:"+user {
+				return true
+			}
+			for _, g := range groups {
+				if g == cand || "group:"+g == cand {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	if cfg != nil && cfg.Auth.Groups != nil {
+		if matchRuleList(cfg.Auth.Groups["admin"]) || matchRuleList(cfg.Auth.Groups["admins"]) {
 			return RoleAdmin
+		}
+		if matchRuleList(cfg.Auth.Groups["editor"]) || matchRuleList(cfg.Auth.Groups["editors"]) {
+			return RoleEditor
 		}
 	}
 	if cfg != nil && cfg.Auth.OIDC != nil {
-		for _, ag := range cfg.Auth.OIDC.AdminGroups {
-			for _, g := range groups {
-				if g == ag {
-					return RoleAdmin
-				}
-			}
+		if matchRuleList(cfg.Auth.OIDC.AdminGroups) {
+			return RoleAdmin
 		}
-		for _, eg := range cfg.Auth.OIDC.EditorGroups {
-			for _, g := range groups {
-				if g == eg {
-					return RoleEditor
-				}
-			}
+		if matchRuleList(cfg.Auth.OIDC.EditorGroups) {
+			return RoleEditor
 		}
-	}
-	if len(groups) == 0 && strings.EqualFold(user, "admin") {
-		return RoleAdmin
 	}
 	return RoleViewer
 }

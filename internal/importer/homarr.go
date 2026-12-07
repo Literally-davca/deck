@@ -62,6 +62,9 @@ func parseHomarrV0JSON(raw []byte) (*Result, error) {
 					} `json:"size"`
 				} `json:"lg"`
 			} `json:"shape"`
+			Integration struct {
+				Type string `json:"type"`
+			} `json:"integration"`
 		} `json:"apps"`
 		Widgets []struct {
 			ID   string `json:"id"`
@@ -88,14 +91,17 @@ func parseHomarrV0JSON(raw []byte) (*Result, error) {
 		return defaultIdx
 	}
 
+	var unsupported []string
 	for _, app := range doc.Apps {
 		href := app.Behaviour.ExternalURL
 		if href == "" {
 			href = app.URL
 		}
-		idx := ensureDefault()
+		idx := -1
 		if ci, ok := catIdx[app.Area.Properties.ID]; ok {
 			idx = ci
+		} else {
+			idx = ensureDefault()
 		}
 		w := clampSpan(app.Shape.Lg.Size.Width, 3)
 		h := clampSpan(app.Shape.Lg.Size.Height, 1)
@@ -107,8 +113,10 @@ func parseHomarrV0JSON(raw []byte) (*Result, error) {
 			W:    w,
 			H:    h,
 		})
+		if app.Integration.Type != "" {
+			unsupported = append(unsupported, app.Name+" integration ("+app.Integration.Type+")")
+		}
 	}
-	var unsupported []string
 	for _, wd := range doc.Widgets {
 		if wd.Type != "" {
 			unsupported = append(unsupported, wd.Type)

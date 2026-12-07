@@ -246,5 +246,5 @@ func (s *Service) fetchBeszelRecords(ctx context.Context, baseURL, token string)
 	}
 	req.Header.Set("Accept", "application/json")
 	body, _, status, err := s.cache.FetchLimited(ctx, req, MaxUpstreamBodyBytes)
-	return body, status, err
+	return body, status, sanitizeProxyError(err)
 }
