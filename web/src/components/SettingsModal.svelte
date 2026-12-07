@@ -11,6 +11,8 @@
     type HASettingsPayload,
     type OIDCSettingsPayload,
     type ThemeConfig,
+    ICON_ACCEPT,
+    uploadIcon,
   } from "../lib/api";
   import { THEME_PACKS } from "../lib/themes";
   import { registerPasskey, type PasskeyInfo } from "../lib/webauthn";
@@ -433,10 +435,7 @@
     iconUploading = true;
     errorMsg = "";
     try {
-      const fd = new FormData();
-      fd.append("file", file);
-      await api("/api/admin/icons", { method: "POST", body: fd });
-      statusMsg = `Uploaded ${file.name}.`;
+      statusMsg = (await uploadIcon(file)).summary;
       await loadIcons();
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : "Icon upload failed";
@@ -965,17 +964,17 @@
         {:else if activeSection === "icons"}
           <div class="sec-head">
             <h2>Icons Library</h2>
-            <p>Upload custom `.svg`, `.png`, `.webp`, or `.ico` icons (max 512 KB) to <code class="mono">/data/icons/</code>. All icons are automatically included in backups.</p>
+            <p>Upload SVG, PNG, JPG, GIF, WebP, AVIF, BMP or ICO icons (max 512 KB each), or a .svgz, .gz or .zip pack (max 5 MB), to <code class="mono">/data/icons/</code>. All icons are automatically included in backups.</p>
           </div>
           <section class="card sec-card">
             <label class="upload-box">
               <input
                 type="file"
-                accept=".svg,.png,.webp,.ico,image/svg+xml,image/png,image/webp,image/x-icon"
+                accept={ICON_ACCEPT}
                 style="display:none"
                 onchange={(e) => uploadIconFromSettings((e.currentTarget as HTMLInputElement).files?.[0])}
               />
-              <span>{iconUploading ? "Uploading..." : "Click to choose an icon file (.svg, .png, .webp, .ico)"}</span>
+              <span>{iconUploading ? "Uploading..." : "Click to choose an icon or a .zip pack"}</span>
             </label>
             <h3 style="margin:8px 0 6px;font-size:14px;">Uploaded Custom Icons ({customIcons.length})</h3>
             <div class="icons-gallery">

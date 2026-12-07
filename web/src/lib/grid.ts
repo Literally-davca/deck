@@ -36,7 +36,8 @@ export function measureRows(node: HTMLElement, report: ((rows: number) => void) 
     const { row, gap } = rowMetrics(node.parentElement);
     cb(Math.max(1, Math.ceil((node.offsetHeight + gap) / (row + gap))));
   };
-  const observer = new ResizeObserver(measure);
+  // Reporting inside the callback resizes the tile again in the same frame ("ResizeObserver loop" error).
+  const observer = new ResizeObserver(() => requestAnimationFrame(measure));
   observer.observe(node);
   return {
     update(next: ((rows: number) => void) | null) {
@@ -225,8 +226,33 @@ export class GridTransaction {
     it.y = Math.max(0, Math.round(y));
   }
 
+  private freeID(base: string): string {
+    const taken = new Set([...this.items, ...this.groups.flatMap((g) => g.items || [])].map((it) => it.id));
+    let id = base;
+    for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
+    return id;
+  }
+
+  duplicateItem(groupIdx: number, itemIdx: number): ItemConfig | null {
+    const list = this.listFor(groupIdx);
+    const src = list?.[itemIdx];
+    if (!list || !src) return null;
+    this.snapshot();
+    const copy: ItemConfig = JSON.parse(JSON.stringify(src));
+    copy.id = this.freeID(`${src.id}-copy`);
+    copy.name = `${src.name} copy`;
+    copy.copy_from = src.copy_from || src.id;
+    delete copy.x;
+    delete copy.y;
+    delete copy.discovered;
+    list.splice(itemIdx + 1, 0, copy);
+    return copy;
+  }
+
   addItem(groupIdx: number, item: ItemConfig): void {
     this.snapshot();
+    // Two tiles with the same name would otherwise share one id.
+    item.id = this.freeID(item.id);
     if (groupIdx === -1) {
       this.items.push(item);
       return;

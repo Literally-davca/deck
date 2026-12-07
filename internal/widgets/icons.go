@@ -22,7 +22,7 @@ var (
 	ErrIconNotFound = errors.New("icon not found")
 	safeIconNameRe  = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	safeMDINameRe   = regexp.MustCompile(`^[a-z0-9-]+$`)
-	svgDangerousRe  = regexp.MustCompile(`(?is)<\s*!(?:doctype|entity)\b|<\s*(script|foreignObject|iframe|object|embed)\b|javascript:|vbscript:|data:text/html|(?:[\s/]|^)on[a-z]+\s*=`)
+	svgDangerousRe  = regexp.MustCompile(`(?is)<\s*!(?:doctype|entity)\b|<\s*(?:[\w.-]+:)?(script|foreignObject|iframe|object|embed)\b|javascript:|vbscript:|data:text/html|(?:[\s/]|^)on[a-z]+\s*=`)
 )
 
 // IconInfo describes an icon stored in <dataDir>/icons/.
@@ -75,7 +75,7 @@ func (s *Service) ResolveIcon(ctx context.Context, name string) ([]byte, string)
 	}
 
 	// Check exact local file first (custom SVG/PNG/WebP/ICO).
-	for _, ext := range []string{"", ".svg", ".png", ".webp", ".ico"} {
+	for _, ext := range []string{"", ".svg", ".png", ".webp", ".ico", ".jpg", ".jpeg", ".gif", ".avif", ".bmp"} {
 		candidate := clean
 		if ext != "" && !strings.HasSuffix(clean, ext) {
 			candidate = base + ext
@@ -118,8 +118,7 @@ func (s *Service) ListCustomIcons() ([]IconInfo, error) {
 			continue
 		}
 		name := ent.Name()
-		ext := strings.ToLower(filepath.Ext(name))
-		if ext != ".svg" && ext != ".png" && ext != ".webp" && ext != ".ico" {
+		if iconType(filepath.Ext(name)) == "" {
 			continue
 		}
 		info, err := ent.Info()
@@ -155,6 +154,9 @@ func (s *Service) SaveCustomIcon(filename string, raw []byte) (IconInfo, error) 
 	stem := strings.TrimSuffix(base, filepath.Ext(base))
 	stem = strings.ToLower(regexp.MustCompile(`[^a-zA-Z0-9_-]+`).ReplaceAllString(stem, "-"))
 	stem = strings.Trim(stem, "-")
+	if len(stem) > 80 { // longer names fail in the filesystem; stem is ASCII here
+		stem = strings.TrimRight(stem[:80], "-")
+	}
 	if stem == "" {
 		stem = "icon"
 	}
@@ -175,8 +177,24 @@ func (s *Service) SaveCustomIcon(filename string, raw []byte) (IconInfo, error) 
 		if len(raw) < 4 || raw[0] != 0 || raw[1] != 0 || (raw[2] != 1 && raw[2] != 2) || raw[3] != 0 {
 			return IconInfo{}, errors.New("invalid ICO file header")
 		}
+	case ".jpg", ".jpeg":
+		if !bytes.HasPrefix(raw, []byte{0xff, 0xd8, 0xff}) {
+			return IconInfo{}, errors.New("invalid JPEG file header")
+		}
+	case ".gif":
+		if !bytes.HasPrefix(raw, []byte("GIF87a")) && !bytes.HasPrefix(raw, []byte("GIF89a")) {
+			return IconInfo{}, errors.New("invalid GIF file header")
+		}
+	case ".avif":
+		if len(raw) < 12 || (string(raw[4:12]) != "ftypavif" && string(raw[4:12]) != "ftypavis") {
+			return IconInfo{}, errors.New("invalid AVIF file header")
+		}
+	case ".bmp":
+		if !bytes.HasPrefix(raw, []byte("BM")) {
+			return IconInfo{}, errors.New("invalid BMP file header")
+		}
 	default:
-		return IconInfo{}, errors.New("unsupported icon format (allowed: .svg, .png, .webp, .ico)")
+		return IconInfo{}, errors.New("unsupported icon format (allowed: svg, png, jpg, gif, webp, avif, bmp, ico; also .svgz, .gz and .zip)")
 	}
 
 	iconsDir := filepath.Join(s.dataDir, "icons")
@@ -187,13 +205,24 @@ func (s *Service) SaveCustomIcon(filename string, raw []byte) (IconInfo, error) 
 	if !safeIconNameRe.MatchString(targetName) {
 		return IconInfo{}, errors.New("invalid icon filename")
 	}
-	targetPath := filepath.Join(iconsDir, targetName)
-	if _, err := os.Stat(targetPath); err == nil {
-		targetName = fmt.Sprintf("custom-%s-%d%s", stem, time.Now().Unix()%10000, ext)
-		targetPath = filepath.Join(iconsDir, targetName)
-	}
-	if err := os.WriteFile(targetPath, raw, 0o640); err != nil {
-		return IconInfo{}, err
+	// never overwrite: tiles point at icons by name
+	for n := 2; ; n++ {
+		out, err := os.OpenFile(filepath.Join(iconsDir, targetName), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
+		if errors.Is(err, os.ErrExist) {
+			targetName = fmt.Sprintf("custom-%s-%d%s", stem, n, ext)
+			continue
+		}
+		if err != nil {
+			return IconInfo{}, err
+		}
+		_, err = out.Write(raw)
+		if closeErr := out.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return IconInfo{}, err
+		}
+		break
 	}
 	return IconInfo{
 		Name:   targetName,
@@ -230,7 +259,8 @@ func validateSVGBytes(raw []byte) error {
 	return nil
 }
 
-func contentTypeForExt(ext string) string {
+// iconType is the content type of a supported icon extension, or "" for anything else.
+func iconType(ext string) string {
 	switch strings.ToLower(ext) {
 	case ".svg":
 		return "image/svg+xml; charset=utf-8"
@@ -240,9 +270,24 @@ func contentTypeForExt(ext string) string {
 		return "image/webp"
 	case ".ico":
 		return "image/x-icon"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".avif":
+		return "image/avif"
+	case ".bmp":
+		return "image/bmp"
 	default:
-		return "application/octet-stream"
+		return ""
 	}
+}
+
+func contentTypeForExt(ext string) string {
+	if t := iconType(ext); t != "" {
+		return t
+	}
+	return "application/octet-stream"
 }
 
 func monogramSVG(name string) []byte {

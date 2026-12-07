@@ -1,7 +1,7 @@
 <script lang="ts">
   import { dismiss } from "../lib/dismiss";
   import { onMount } from "svelte";
-  import { api, type CustomIconInfo } from "../lib/api";
+  import { api, ICON_ACCEPT, uploadIcon, type CustomIconInfo } from "../lib/api";
   import {
     COLOR_SWATCHES,
     COMMON_EMOJIS,
@@ -23,6 +23,7 @@
   let customIcons = $state<CustomIconInfo[]>([]);
   let uploading = $state(false);
   let uploadErr = $state("");
+  let uploadNote = $state("");
   let dragOver = $state(false);
 
   async function loadUploadedIcons() {
@@ -37,14 +38,18 @@
   async function uploadFile(file: File | null | undefined) {
     if (!file) return;
     uploadErr = "";
+    uploadNote = "";
     uploading = true;
     try {
-      const fd = new FormData();
-      fd.append("file", file);
-      const created = await api<CustomIconInfo>("/api/admin/icons", { method: "POST", body: fd });
+      const created = await uploadIcon(file);
       await loadUploadedIcons();
-      onChange(created.name, iconColor);
-      open = false;
+      // a pack stays open so one of its icons can be picked
+      if (created.count > 1 || created.skipped?.length) {
+        uploadNote = created.summary;
+      } else {
+        onChange(created.name, iconColor);
+        open = false;
+      }
     } catch (e) {
       uploadErr = e instanceof Error ? e.message : "Icon upload failed";
     } finally {
@@ -156,13 +161,14 @@
         >
           <input
             type="file"
-            accept=".svg,.png,.webp,.ico,image/svg+xml,image/png,image/webp,image/x-icon"
+            accept={ICON_ACCEPT}
             style="display:none"
             onchange={(e) => uploadFile((e.currentTarget as HTMLInputElement).files?.[0])}
           />
-          <span>{uploading ? "Uploading icon..." : "Drop SVG/PNG/WebP/ICO here or click to upload (max 512 KB)"}</span>
+          <span>{uploading ? "Uploading icon..." : "Drop an image (SVG, PNG, JPG, GIF, WebP, AVIF, BMP, ICO; max 512 KB) or a .svgz, .gz or .zip (max 5 MB), or click"}</span>
         </label>
         {#if uploadErr}<div class="ip-err">{uploadErr}</div>{/if}
+        {#if uploadNote}<div class="ip-hint" role="status">{uploadNote}</div>{/if}
         <div class="ip-grid">
           {#each filteredUploads as ic}
             <button
@@ -388,5 +394,15 @@
   .emoji-btn.selected {
     border-color: var(--compass);
     background: var(--compass-wash);
+  }
+  @media (pointer: coarse), (max-width: 639px) {
+    .swatch,
+    .swatch-none,
+    .ip-wrap :global(.btn),
+    .ip-wrap :global(.input),
+    .ip-wrap button {
+      min-width: 36px;
+      min-height: 36px;
+    }
   }
 </style>

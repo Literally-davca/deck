@@ -15,6 +15,9 @@ Complete reference for configuring boards, groups, items, secrets, and every bui
 - [Action Buttons](#action-buttons)
 - [Host Docker and Moorage](#host-docker-and-moorage)
 - [Monitoring and Virtualization](#monitoring-and-virtualization)
+- [UPS and Power NUT](#ups-and-power-nut)
+- [Storage Backups and Sync](#storage-backups-and-sync)
+- [Security and Identity](#security-and-identity)
 - [DNS and VPN](#dns-and-vpn)
 - [Reverse Proxies and Firewalls](#reverse-proxies-and-firewalls)
 - [Media Servers and Requests](#media-servers-and-requests)
@@ -95,7 +98,31 @@ groups:
 | `allow_viewers` | `bool` | `home-assistant`, `action` | Allow `viewer` role to invoke the action (default `false`). |
 | `fields` | `list` | `http-json` (or override) | GJSON field extractors (`label`, `path`, `unit`, `format`). |
 | `tabs` | `list` | `tabs` | Nested `{ label, widget }` entries. |
-| `options` | `map` | Widget-specific | Extra typed parameters documented per widget below. |
+| `options` | `map` | Widget-specific | Extra typed parameters documented per widget below (including shared `max_items` and `show`). |
+
+### Tile Display Options (`options.max_items` & `options.show`)
+
+Any list- or metric-based tile accepts two shared display options inside `widget.options` (each tab in a `tabs` widget reads its own `options`):
+
+| Option | Type | Range / Values | Description |
+|---|---|---|---|
+| `options.max_items` | `int` | `0..30` | Caps list rows shown on the tile. `0` hides list rows while preserving the summary/header; omitting the key uses the widget's default. On `rss` (`8..20`) and `releases` (`5..20`), the backend fetch limit also scales within its bounded range. |
+| `options.show` | `[]string` | Widget-specific keys | Filters visible metrics or tile sections. Omitting `show` (or providing only unknown keys) falls back to the widget's defaults. |
+
+Known `options.show` keys:
+- **`moorage`:** `summary`, `problems`, `updates`, `hosts`, `cpu`, `ram`, `disk` (default enables all except `disk`).
+- **`beszel`:** `status`, `cpu`, `ram`, `disk`, `temp`.
+- **`server-stats`:** `cpu`, `ram`, `disk`.
+- **`metrics-row` widgets** (e.g. `proxmox`, `sonarr`, `radarr`, `truenas`, `pbs`, `syncthing`, `crowdsec`, `authentik`, `http-json`): normalized lowercase metric labels (spaces/punctuation replaced by `_`, e.g. `active_bans`, `failed_logins_24h`).
+
+```yaml
+widget:
+  type: moorage
+  socket: /run/moorage/widget.sock
+  options:
+    max_items: 4
+    show: [summary, problems, updates, hosts, cpu, ram]
+```
 
 ---
 
@@ -195,21 +222,27 @@ Plain service card with no `widget:` block.
             label: Deploy
 ```
 
+Personal notes in a tab are kept under the tab's `id`, or its position when it has none. The editor adds ids; if you reorder `notes` tabs by hand, first give each one an `id` equal to its current position (`id: "0"`, `id: "1"`).
+
 ---
 
 ## Home Assistant
 
+Both `home-assistant` and `ha-room` reuse the global `integrations.home_assistant` config (recommended) or per-widget `url` + `token` (a custom `url` on another origin cannot reuse the global token):
+
+```yaml
+integrations:
+  home_assistant:
+    url: http://homeassistant.local:8123
+    token: "${secret:ha_token}"
+    # ca_bundle: /data/ha-ca.pem
+```
+
+### Single Entity (`home-assistant`)
+
 - **Type:** `home-assistant`
-- **Global config (recommended in `deck.yaml`):**
-  ```yaml
-  integrations:
-    home_assistant:
-      url: http://homeassistant.local:8123
-      token: "${secret:ha_token}"
-      # ca_bundle: /data/ha-ca.pem
-  ```
 - **Required widget option:** `options.entity_id`
-- **Optional:** `url` + `token` (per-widget override; a custom `url` on another origin cannot reuse the global token), `options.tap_action` (`toggle` | `turn_on` | `turn_off` | `activate` | `none`), `options.secondary_attribute`, `confirm`, `confirm_text`, `allow_viewers`, `refresh` (default `10s`).
+- **Optional:** `url` + `token`, `options.tap_action` (`toggle` | `turn_on` | `turn_off` | `activate` | `none`), `options.secondary_attribute`, `confirm`, `confirm_text`, `allow_viewers`, `refresh` (default `10s`).
 
 ```yaml
 - id: office-lamp
@@ -226,6 +259,38 @@ Plain service card with no `widget:` block.
       entity_id: light.office_lamp
       tap_action: toggle
       secondary_attribute: brightness
+```
+
+### Room Card (`ha-room`)
+
+- **Type:** `ha-room`
+- **Required:** `options.entities` (`1..6` entries of `{ entity_id, label?, kind?, icon? }`, where `kind` is `"sensor"` or `"toggle"` — defaults to `"toggle"` for `light`, `switch`, `fan`, `input_boolean`, `cover`, `script`, `scene` and `"sensor"` otherwise).
+- **Optional:** `url` + `token` (per-widget override), `confirm`, `confirm_text`, `allow_viewers` (toggles are validated server-side against `options.entities` and blocked in Kiosk/Edit mode), `refresh` (default `15s`).
+
+```yaml
+- id: living-room
+  name: Living Room
+  icon: mdi:sofa
+  w: 4
+  h: 2
+  widget:
+    type: ha-room
+    allow_viewers: true
+    confirm: false
+    options:
+      entities:
+        - entity_id: sensor.living_room_temperature
+          label: Temp
+          kind: sensor
+        - entity_id: sensor.living_room_humidity
+          label: Humidity
+          kind: sensor
+        - entity_id: light.living_room_ceiling
+          label: Ceiling
+          kind: toggle
+          icon: mdi:ceiling-light
+        - entity_id: switch.tv_plug
+          label: TV
 ```
 
 ---
@@ -291,7 +356,7 @@ Plain service card with no `widget:` block.
 
 - **`server-stats`:** No required fields (`refresh` default `15s`).
 - **`docker-containers`:** Requires top-level `discovery.docker` in `deck.yaml` (`refresh` default `30s`).
-- **`moorage`:** Resolves connection in priority order: widget `socket` → widget `url` (+ `token` or global token if same origin) → global `discovery.moorage` → env `MOORAGE_WIDGET_SOCKET`. (`refresh` default `30s`).
+- **`moorage`:** Resolves connection in priority order: widget `socket` → widget `url` (+ `token` or global token if same origin) → global `discovery.moorage` → env `MOORAGE_WIDGET_SOCKET`. (`refresh` default `30s`). Supports `options.max_items` (`0..30`; `0` hides problem/update stack rows and hosts while keeping summary counters) and `options.show` (`summary`, `problems`, `updates`, `hosts`, `cpu`, `ram`, `disk`).
 
 ```yaml
 - id: host-stats
@@ -329,11 +394,13 @@ Plain service card with no `widget:` block.
 
 | Type | Required | Auth Field(s) | Options | Default Refresh |
 |---|---|---|---|---|
-| `beszel` | `url` + credentials | `username` + `password` (PocketBase) or `token` | `options.system` (optional host name/ID) | `15s` |
+| `beszel` | `url` + credentials | `username` + `password` (PocketBase) or `token` | `options.system` (optional host name/ID), `options.sparklines` (`bool`, default `true` for single-system, `false` for overview), `options.history` (`"1h"` \| `"6h"` \| `"24h"`), `options.max_items`, `options.show` | `15s` |
 | `proxmox` | `url`, `token` | `token` (or `api_key`, format `user@pam!id=secret`) | `options.insecure_tls` (`bool`) | `20s` |
 | `prometheus` | `url` | optional `token` (Bearer) | `options.query` (default `up`) | `30s` |
 | `uptimekuma` | `url` | none | — | `30s` |
 | `ping` | `url` (or item `ping`/`href`) | none | — | `30s` |
+| `certificate-expiry` | `options.targets` (or `url`) | none | `options.targets` (1–12 `https://` or `host[:port]` strings or `{ label, host }`), `options.warn_days` (`30`), `options.crit_days` (`7`), `options.insecure_tls` (`false`), `options.max_items` (`6`) | `6h` |
+| `status-matrix` | `options.targets` | none | `options.targets` (1–12 `http://`, `https://`, or `tcp://host:port` strings or `{ name, url }`), `options.accept_4xx` (`false`), `options.insecure_tls` (`false`), `options.max_items` (`12`) | `30s` |
 
 ```yaml
 - id: beszel
@@ -346,7 +413,9 @@ Plain service card with no `widget:` block.
     username: "${secret:beszel_user}"
     password: "${secret:beszel_pass}"
     options:
-      system: "" # omit or leave empty for all-hosts overview
+      system: ""        # omit or leave empty for all-hosts overview
+      sparklines: true  # default true for single-system, false for overview
+      history: "6h"     # 1h | 6h | 24h
 
 - id: proxmox
   name: Proxmox VE
@@ -376,6 +445,146 @@ Plain service card with no `widget:` block.
   widget:
     type: uptimekuma
     url: http://uptime-kuma:3001
+
+- id: tls-certs
+  name: TLS Certificates
+  w: 4
+  h: 2
+  widget:
+    type: certificate-expiry
+    refresh: 6h
+    options:
+      warn_days: 30
+      crit_days: 7
+      insecure_tls: false
+      max_items: 6
+      targets:
+        - label: Deck
+          host: https://deck.example.com
+        - host: nas.lan:8443
+
+- id: service-matrix
+  name: Core Probes
+  w: 4
+  h: 2
+  widget:
+    type: status-matrix
+    refresh: 30s
+    options:
+      accept_4xx: false
+      insecure_tls: true
+      max_items: 12
+      targets:
+        - name: Traefik
+          url: https://traefik.lan/ping
+        - name: Postgres
+          url: tcp://192.168.1.20:5432
+```
+
+---
+
+## UPS and Power NUT
+
+| Type | Required | Auth Field(s) | Options | Default Refresh |
+|---|---|---|---|---|
+| `ups-nut` | `url` (or `options.host`) | none | `url` (`host[:port]`, `nut://host[:port]`, `tcp://host[:port]`, default port `3493`), `options.host` / `options.port` (YAML fallback), `options.ups` (auto-discovered via `LIST UPS` if omitted), `options.warn_battery` (default `20`) | `15s` |
+
+```yaml
+- id: rack-ups
+  name: Rack UPS
+  w: 4
+  h: 2
+  widget:
+    type: ups-nut
+    url: nut://192.168.1.15:3493
+    refresh: 15s
+    options:
+      ups: apc-rack        # optional; omit to auto-discover first UPS
+      warn_battery: 20     # warn when battery <= 20%
+```
+
+---
+
+## Storage Backups and Sync
+
+| Type (Aliases) | Required | Auth Field(s) | Options | Default Refresh |
+|---|---|---|---|---|
+| `truenas` | `url`, `api_key` | `api_key` or `token` (`Bearer`) | `options.insecure_tls` (`false`), `options.max_items` (`5`) | `60s` |
+| `proxmox-backup-server` (`pbs`) | `url`, `token` | `token` or `api_key` (`user@realm!tokenid:secret` or `PBSAPIToken=...`) | `options.insecure_tls` (`false`), `options.max_items` (`4`) | `60s` |
+| `syncthing` | `url`, `api_key` | `api_key` or `token` (`X-API-Key`) | `options.insecure_tls` (`false`), `options.max_items` (`5`) | `30s` |
+
+```yaml
+- id: truenas
+  name: TrueNAS Scale
+  w: 4
+  h: 2
+  widget:
+    type: truenas
+    url: https://truenas.lan
+    api_key: "${secret:truenas_api_key}"
+    options:
+      insecure_tls: true
+      max_items: 5
+
+- id: pbs
+  name: Proxmox Backup Server
+  w: 4
+  h: 2
+  widget:
+    type: proxmox-backup-server # alias: pbs
+    url: https://pbs.lan:8007
+    token: "${secret:pbs_token}" # e.g. monitor@pbs!deck:xxxxxxxx-xxxx-...
+    options:
+      insecure_tls: true
+      max_items: 4
+
+- id: syncthing
+  name: Syncthing
+  w: 4
+  h: 2
+  widget:
+    type: syncthing
+    url: http://syncthing.lan:8384
+    api_key: "${secret:syncthing_api_key}"
+    options:
+      max_items: 5
+```
+
+---
+
+## Security and Identity
+
+| Type | Required | Auth Field(s) | Options | Default Refresh |
+|---|---|---|---|---|
+| `crowdsec` | `url`, `api_key` | `api_key` or `token` (`X-Api-Key`) | `options.include_capi` (`false`), `options.warn_threshold` (`0` = disabled), `options.insecure_tls` (`false`), `options.max_items` (`4`) | `60s` |
+| `authentik` | `url`, `token` | `token` or `api_key` (`Bearer`) | `options.warn_failed_logins` (`0` = disabled), `options.insecure_tls` (`false`) | `60s` |
+
+CrowdSec leaves the CAPI community blocklist out of the request unless `include_capi` is on. Authentik counts failed logins of the last 24 hours up to 1000, and shows outposts only when the token may read their health.
+
+```yaml
+- id: crowdsec
+  name: CrowdSec LAPI
+  w: 4
+  h: 2
+  widget:
+    type: crowdsec
+    url: http://crowdsec.lan:8080
+    api_key: "${secret:crowdsec_api_key}"
+    options:
+      include_capi: false
+      warn_threshold: 10
+      max_items: 4
+
+- id: authentik
+  name: Authentik SSO
+  w: 4
+  h: 2
+  widget:
+    type: authentik
+    url: https://auth.example.com
+    token: "${secret:authentik_token}"
+    options:
+      warn_failed_logins: 5
 ```
 
 ---
@@ -658,6 +867,17 @@ All four *arr widgets take `url` + `api_key` (`X-Api-Key`), default refresh `60s
 
 ## Feeds Weather and Utilities
 
+| Type | Required | Auth Field(s) | Options | Default Refresh |
+|---|---|---|---|---|
+| `rss` | `url` | none | `options.max_items` (`8..20`, default `8`) | `30m` |
+| `releases` | `options.repos` (1–12) | optional `token` (GitHub PAT) | `options.repos` (single-repo shorthand `options.repo` or `url`), `options.max_items` (`5..20`, default `5`) | `1h` |
+| `weather` | none (defaults Prague) | none | `options.location`, `options.lat`, `options.lon` | `30m` |
+| `calendar` | none (date card) or `url` / `options.feeds` | optional `username`+`password` (Basic) or `token` (Bearer), sent only to feeds on the first feed's server (as are `headers`) | `options.label`, `options.feeds` (1–4 `{ id, name, url, color }`), `options.days` (`1..60`, default `14`), `options.max_items` (default `5`) | Static or `30m` |
+| `notes` | none | none (requires Deck sign-in to save) | none (per-user SQLite notes, max `16 KiB`) | Interactive |
+| `clock` | none | none | `options.zones` (up to 6 `{ label, tz }`), `options.format` (`"24h"` \| `"12h"`), `options.show_seconds` (`false`), `options.countdown` (`{ label, target }`) | Static |
+| `energy-spot` | `options.zone` (`api`) or `options.entity_id` (`ha`) | optional `token` (per-widget HA override) | `options.source` (`"api"` \| `"ha"`), `options.zone` (`"CZ"`), `options.entity_id`, `options.unit` (`"kwh"` \| `"mwh"`), `options.currency` (`"EUR"`), `options.fx_rate` (`1`), `options.window_hours` (`1..6`, default `2`) | `30m` (`api`) / `5m` (`ha`) |
+| `search` | none | none | `options.engine`, `options.placeholder` | Static |
+
 ```yaml
 - id: rss-news
   name: Tech News
@@ -667,16 +887,21 @@ All four *arr widgets take `url` + `api_key` (`X-Api-Key`), default refresh `60s
     type: rss
     url: https://lobste.rs/rss
     refresh: 30m
+    options:
+      max_items: 10
 
 - id: gh-releases
   name: Deck Releases
   w: 4
-  h: 2
+  h: 3
   widget:
     type: releases
     # token: "${secret:github_pat}" # optional
     options:
-      repo: Literally-davca/deck
+      repos:                 # owner/name or a github.com link, up to 12
+        - Literally-davca/deck
+        - https://github.com/henrygd/beszel
+      max_items: 8           # newest commits shown, 5-20 (display up to 30)
 
 - id: weather
   name: Prague Weather
@@ -690,6 +915,7 @@ All four *arr widgets take `url` + `api_key` (`X-Api-Key`), default refresh `60s
       lat: "50.0755"
       lon: "14.4378"
 
+# Static date-only calendar card (no feeds configured):
 - id: today
   name: Calendar
   w: 3
@@ -698,6 +924,90 @@ All four *arr widgets take `url` + `api_key` (`X-Api-Key`), default refresh `60s
     type: calendar
     options:
       label: Today
+
+# Multi-feed ICS agenda (store private ICS URLs in secrets.yaml):
+- id: agenda
+  name: Upcoming Events
+  w: 4
+  h: 3
+  widget:
+    type: calendar
+    refresh: 30m
+    # username: "${secret:cal_user}" # optional Basic auth
+    # password: "${secret:cal_pass}"
+    options:
+      label: Agenda
+      days: 14               # 1..60
+      max_items: 5
+      feeds:
+        - id: work
+          name: Work
+          url: "${secret:ics_work_url}"
+          color: "#2CC5C0"
+        - id: holidays
+          name: Holidays
+          url: https://example.com/holidays.ics
+          color: "#F5C451"
+
+- id: quick-notes
+  name: Scratchpad
+  w: 4
+  h: 3
+  widget:
+    type: notes
+
+- id: world-clock
+  name: World Clock
+  w: 4
+  h: 2
+  widget:
+    type: clock
+    options:
+      format: "24h"          # 24h | 12h
+      show_seconds: false
+      zones:
+        - label: Prague
+          tz: Europe/Prague
+        - label: UTC
+          tz: UTC
+        - label: New York
+          tz: America/New_York
+      countdown:
+        label: Release
+        target: "2026-12-31T23:59:59Z"
+
+- id: spot-cz
+  name: Electricity Spot (CZ)
+  w: 4
+  h: 2
+  widget:
+    type: energy-spot
+    refresh: 30m
+    options:
+      source: api            # api | ha
+      zone: CZ               # e.g. CZ, DE-LU, AT, PL, SK, FR, NL, GB
+      unit: kwh              # kwh | mwh
+      currency: CZK
+      fx_rate: 25.2
+      window_hours: 2        # 1..6
+
+# Optional Home Assistant sensor mode for energy-spot:
+# - id: spot-ha
+#   name: Spot Price (HA)
+#   w: 4
+#   h: 2
+#   widget:
+#     type: energy-spot
+#     refresh: 5m
+#     # url: http://homeassistant.local:8123 # optional override
+#     # token: "${secret:ha_token}"
+#     options:
+#       source: ha
+#       entity_id: sensor.nordpool_kwh_cz_eur_3_10_021
+#       unit: kwh
+#       currency: EUR
+#       fx_rate: 1
+#       window_hours: 2
 
 - id: web-search
   name: Search
@@ -716,7 +1026,7 @@ All four *arr widgets take `url` + `api_key` (`X-Api-Key`), default refresh `60s
 
 - **Type:** `meme`
 - **Required:** `source` (`xkcd` | `meme-api` | `lemmy` | `rss` | `json` | `local`)
-- **Optional:** `cadence` (`daily` default, `hourly`, or duration like `4h`), `url` (for `lemmy`/`rss`/`json`), `subreddits` (list for `meme-api`), `allow_nsfw` (default `false`).
+- **Optional:** `cadence` (`daily` default, `hourly`, or duration like `4h`), `url` (for `lemmy`/`rss`/`json`), `subreddits` (list for `meme-api`), `options.instance` (default `https://lemmy.world`) and `options.community` (default `memes`) for `lemmy`, `allow_nsfw` (default `false`).
 - For `source: local`, place `.jpg`, `.png`, `.webp`, or `.gif` files in `<dataDir>/memes/`.
 
 ```yaml

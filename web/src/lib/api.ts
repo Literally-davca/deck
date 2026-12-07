@@ -49,6 +49,7 @@ export interface BootstrapResponse {
 }
 
 export interface TabWidgetConfig {
+  id?: string;
   label: string;
   widget: WidgetConfig;
 }
@@ -58,6 +59,49 @@ export interface WidgetFieldSpec {
   path: string;
   unit?: string;
   format?: string;
+}
+
+export interface CalendarFeedOption {
+  id?: string;
+  name: string;
+  url?: string;
+  color?: string;
+  has_url?: boolean;
+  clear_url?: boolean;
+}
+
+export interface HARoomEntityOption {
+  entity_id: string;
+  label?: string;
+  kind?: "sensor" | "toggle";
+  icon?: string;
+}
+
+export interface ClockZoneOption {
+  label: string;
+  tz: string;
+}
+
+export interface ClockCountdownOption {
+  label: string;
+  target: string;
+}
+
+export interface StatusTargetOption {
+  name?: string;
+  label?: string;
+  url?: string;
+  host?: string;
+}
+
+export interface UserNotePayload {
+  authenticated: boolean;
+  kiosk?: boolean;
+  auth_mode?: string;
+  board_slug?: string;
+  item_id?: string;
+  content: string;
+  updated_at?: number;
 }
 
 export interface WidgetConfig {
@@ -84,6 +128,8 @@ export interface WidgetConfig {
   options?: Record<string, unknown>;
   tabs?: TabWidgetConfig[];
   has_secrets?: boolean;
+  has_username?: boolean;
+  has_url?: boolean;
 }
 
 export interface ItemConfig {
@@ -108,6 +154,7 @@ export interface ItemConfig {
   x?: number;
   y?: number;
   discovered?: boolean;
+  copy_from?: string; // unsaved duplicate: the server copies the source tile's credentials
   widget?: WidgetConfig;
 }
 
@@ -267,4 +314,15 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     throw err;
   }
   return data as T;
+}
+
+export const ICON_ACCEPT = ".svg,.svgz,.png,.jpg,.jpeg,.gif,.webp,.avif,.bmp,.ico,.gz,.zip";
+
+// One upload can be a single icon, a gzipped one or a ZIP with many.
+export async function uploadIcon(file: File) {
+  const fd = new FormData();
+  fd.append("file", file);
+  const res = await api<CustomIconInfo & { count: number; skipped?: string[]; skipped_count?: number }>("/api/admin/icons", { method: "POST", body: fd });
+  const skipped = res.skipped?.length ? ` Skipped ${res.skipped_count ?? res.skipped.length}: ${res.skipped.slice(0, 3).join("; ")}` : "";
+  return { ...res, summary: `Added ${res.count} icon${res.count === 1 ? "" : "s"}.${skipped}` };
 }

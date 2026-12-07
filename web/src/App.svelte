@@ -347,6 +347,8 @@
   {/if}
 
   {#if editMode && board && EditModeComp}
+    <!-- The editor copies the board it was opened on; another board needs a fresh one. -->
+    {#key board.slug}
     <EditModeComp
       {board}
       {containers}
@@ -372,11 +374,14 @@
         }
       }}
       onBoardCreated={async (slug) => {
+        editAutoOpenAdd = false;
+        editFixItem = "";
         window.history.pushState({}, "", `/b/${slug}`);
         await refreshAll(slug);
       }}
       onCancel={() => { editMode = false; editAutoOpenAdd = false; }}
     />
+    {/key}
   {:else}
     <BoardView
       {boards}

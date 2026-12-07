@@ -294,3 +294,31 @@ func TestPasskeyRejectsIPHostAndUniformLoginError(t *testing.T) {
 		t.Fatalf("expected bootstrap admin BeginRegistration to succeed, got opts=%v cid=%q err=%v", opts != nil, cid, err)
 	}
 }
+
+// A new account with a deleted account's name must start empty.
+func TestDeletedUserDataDoesNotPassToNewAccount(t *testing.T) {
+	dir := t.TempDir()
+	db := store.NewLazy(dir)
+	defer db.Close()
+	svc := NewService(config.NewManager(dir), db)
+	ctx := context.Background()
+
+	if err := svc.CreateLocalUser(ctx, "carol", "Carol", RoleViewer, "correcthorse1", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertUserNote(ctx, store.UserNote{UserID: "carol", BoardSlug: "main", ItemID: "n", Content: "private"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddPersonalBookmark(ctx, store.BookmarkRecord{ID: "b1", Username: "carol", Title: "x", Href: "https://example.test"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DeleteLocalUser(ctx, "carol"); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := db.GetUserNote(ctx, "carol", "main", "n"); err != nil || found {
+		t.Fatalf("note survived account deletion (found=%v err=%v)", found, err)
+	}
+	if list, err := db.ListPersonalBookmarks(ctx, "carol"); err != nil || len(list) != 0 {
+		t.Fatalf("bookmarks survived account deletion: %v %v", list, err)
+	}
+}

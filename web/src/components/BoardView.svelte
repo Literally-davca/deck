@@ -367,6 +367,8 @@
               {item}
               kiosk={board.kiosk}
               canEdit={board.can_edit}
+              authenticated={actor.authenticated}
+              {authMode}
               groupCols={boardCols}
               containerStatus={item.container ? containers[item.container] || null : null}
               onFix={item.discovered ? undefined : fixTile}
@@ -396,6 +398,8 @@
                 {item}
                 kiosk={board.kiosk}
                 canEdit={board.can_edit}
+                authenticated={actor.authenticated}
+                {authMode}
                 groupCols={gCols}
                 containerStatus={item.container ? containers[item.container] || null : null}
                 onFix={item.discovered ? undefined : fixTile}
@@ -663,7 +667,7 @@
     }
     .board-groups-grid,
     .deck-grid {
-      grid-template-columns: 1fr !important;
+      grid-template-columns: minmax(0, 1fr) !important; /* plain 1fr grows to the widest tile's content */
     }
     .search-field {
       width: 100%;

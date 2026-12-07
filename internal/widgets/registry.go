@@ -2,6 +2,7 @@ package widgets
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -237,6 +238,42 @@ func (s *Service) EvaluateWidget(ctx context.Context, cfg *config.DeckConfig, se
 		return s.evalSABnzbd(ctx, board.Slug, item.ID, w, secrets, force)
 	case "tabs":
 		return s.EvaluateWidgetTab(ctx, cfg, secrets, board, item, 0, force)
+	case "certificate-expiry":
+		return s.evalCertificateExpiry(ctx, board.Slug, item.ID, w, force)
+	case "status-matrix":
+		return s.evalStatusMatrix(ctx, board.Slug, item.ID, w, force)
+	case "ups-nut":
+		return s.evalUPSNut(ctx, board.Slug, item.ID, w, force)
+	case "truenas":
+		return s.evalTrueNAS(ctx, board.Slug, item.ID, w, secrets, force)
+	case "proxmox-backup-server", "pbs":
+		return s.evalPBS(ctx, board.Slug, item.ID, w, secrets, force)
+	case "syncthing":
+		return s.evalSyncthing(ctx, board.Slug, item.ID, w, secrets, force)
+	case "crowdsec":
+		return s.evalCrowdSec(ctx, board.Slug, item.ID, w, secrets, force)
+	case "authentik":
+		return s.evalAuthentik(ctx, board.Slug, item.ID, w, secrets, force)
+	case "ha-room":
+		return s.evalHARoom(ctx, cfg, secrets, board.Slug, item.ID, w, force)
+	case "energy-spot":
+		return s.evalEnergySpot(ctx, cfg, secrets, board.Slug, item.ID, w, force)
+	case "notes":
+		return CacheResult{
+			Data:      map[string]any{"kind": "notes"},
+			FetchedAt: time.Now(),
+		}
+	case "clock":
+		return CacheResult{
+			Data: map[string]any{
+				"kind":         "clock",
+				"zones":        w.Options["zones"],
+				"countdown":    w.Options["countdown"],
+				"format":       optStr(w.Options, "format", "24h"),
+				"show_seconds": optBool(w.Options, "show_seconds", false),
+			},
+			FetchedAt: time.Now(),
+		}
 	case "home-assistant":
 		return s.cache.GetOrFetch(ctx, "widget:"+board.Slug+":"+item.ID+":ha", parseDurationOr(w.Refresh, 10*time.Second), force, func(ctx context.Context) (any, error) {
 			return s.fetchHomeAssistantState(ctx, cfg, secrets, w)
@@ -480,6 +517,9 @@ func (s *Service) fetchMoorageWidget(ctx context.Context, cfg *config.DeckConfig
 		}
 	}
 	tok, _ = config.InterpolateString(tok, secrets, nil)
+	// The usual widget and preview deadlines are too short for this one.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discovery.MoorageTimeout)
+	defer cancel()
 	return discovery.FetchMoorageSummary(ctx, sock, resolvedURL, tok)
 }
 
@@ -630,6 +670,20 @@ func sanitizeProxyError(err error) error {
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
 		return errors.New("upstream hostname lookup failed")
+	}
+	// x509 messages quote host names, IPs and CA names from the certificate.
+	var hostErr x509.HostnameError
+	var caErr x509.UnknownAuthorityError
+	var certErr x509.CertificateInvalidError
+	switch {
+	case errors.As(err, &hostErr):
+		return errors.New("tls: certificate does not match the host name")
+	case errors.As(err, &caErr):
+		return errors.New("tls: certificate signed by unknown authority")
+	case errors.As(err, &certErr) && certErr.Reason == x509.Expired:
+		return errors.New("tls: certificate has expired or is not yet valid")
+	case errors.As(err, &certErr):
+		return errors.New("tls: certificate is invalid")
 	}
 	msg := hostPortErrorRe.ReplaceAllString(err.Error(), "<upstream>")
 	return errors.New(msg)

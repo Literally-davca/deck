@@ -1,10 +1,20 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import { flip } from "svelte/animate";
-  import { api, type BoardPayload, type ContainerStatus, type GroupConfig, type ItemConfig } from "../lib/api";
+  import { api, type BoardPayload, type ContainerStatus, type GroupConfig, type ItemConfig, type WidgetConfig } from "../lib/api";
   import { GridTransaction, clampSpan, groupColumns, measureRows, rowMetrics, rowTrack, sizeOptions } from "../lib/grid";
+  import { newBoardLevel, slugify } from "../lib/access";
   import { dismiss } from "../lib/dismiss";
-  import { sizeBoundsForItem } from "../lib/templates";
+  import { sampleDataForWidget, sizeBoundsForItem } from "../lib/templates";
+  import {
+    MAX_ITEMS_LIMIT,
+    SHOW_OPTIONS_BY_TYPE,
+    defaultShowKeys,
+    isShowOptionEnabled,
+    normalizeShowKey,
+    resolveShowSet,
+    type ShowOptionDef,
+  } from "../lib/tileOptions";
   import WidgetCard from "./WidgetCard.svelte";
   import ShareDialog from "./ShareDialog.svelte";
   import WidgetStudioModal from "./WidgetStudioModal.svelte";
@@ -81,6 +91,13 @@
   const dirty = $derived(JSON.stringify({ items, groups }) !== baseline);
 
   let selectedID = $state("");
+  // The panel floats (pushing the board would re-flow it), on the side away from the picked tile.
+  let inspectorLeft = $state(false);
+  $effect(() => {
+    if (!selectedID) return;
+    const r = document.querySelector(".edit-tile.selected")?.getBoundingClientRect();
+    if (r) inspectorLeft = r.left + r.width / 2 > window.innerWidth / 2;
+  });
   let shareOpen = $state(false);
   let viewAccess = $state(untrack(() => board.view_access));
   let editAccess = $state(untrack(() => board.edit_access));
@@ -170,6 +187,173 @@
     if (!selected) return;
     tx.updateItem(selected.g, selected.i, selected.g, { ...txItem(selected.g, selected.i), ...patch });
     syncState(`Updated ${patch.name || selected.item.name}`);
+  }
+
+  const LIST_DEFAULT_ROWS: Record<string, number> = {
+    rss: 4,
+    releases: 5,
+    beszel: 5,
+    moorage: 6,
+    tailscale: 5,
+    "docker-containers": 5,
+    calendar: 5,
+    truenas: 5,
+    "proxmox-backup-server": 4,
+    pbs: 4,
+    syncthing: 5,
+    crowdsec: 4,
+    "certificate-expiry": 6,
+    "status-matrix": 12,
+  };
+
+  function isListCapableWidget(w?: WidgetConfig | null): boolean {
+    if (!w) return false;
+    if (w.type === "beszel") {
+      return typeof w.options?.system !== "string" || w.options.system.trim() === "";
+    }
+    return w.type in LIST_DEFAULT_ROWS;
+  }
+
+  function defaultRowsForWidget(wType: string): number {
+    return LIST_DEFAULT_ROWS[wType] ?? 5;
+  }
+
+  function canonicalSampleType(wType: string): string {
+    switch (wType) {
+      case "pbs":
+        return "proxmox-backup-server";
+      case "nginx-proxy-manager":
+        return "npm";
+      case "forgejo":
+        return "gitea";
+      case "jellyseerr":
+        return "overseerr";
+      default:
+        return wType;
+    }
+  }
+
+  function showOptionsForWidget(item: ItemConfig, w?: WidgetConfig | null): ShowOptionDef[] {
+    if (!w) return [];
+    const fixed = SHOW_OPTIONS_BY_TYPE[w.type];
+    if (fixed) return fixed;
+    if (w.type === "tailscale") return [];
+
+    const out: ShowOptionDef[] = [];
+    const seen = new Set<string>();
+    const addOpt = (key: string, label: string) => {
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      out.push({ key, label });
+    };
+
+    const sample = sampleDataForWidget({
+      ...item,
+      widget: { ...w, type: canonicalSampleType(w.type) },
+    });
+    if (sample && Array.isArray(sample.metrics)) {
+      for (const m of sample.metrics) {
+        if (m && typeof m === "object" && "label" in m) {
+          const lbl = String((m as { label?: unknown }).label || "").trim();
+          const key = normalizeShowKey(lbl);
+          if (key) addOpt(key, lbl);
+        }
+      }
+    }
+
+    if (Array.isArray(w.options?.show)) {
+      for (const raw of w.options.show) {
+        if (typeof raw !== "string") continue;
+        const trimmed = raw.trim();
+        const key = normalizeShowKey(trimmed);
+        if (key) addOpt(key, trimmed);
+      }
+    }
+
+    return out;
+  }
+
+  function mutateActiveWidgetOptions(
+    mutator: (opts: Record<string, unknown>, targetWidget: WidgetConfig) => void,
+    announce: string
+  ) {
+    if (!selected || selected.item.discovered) return;
+    const cur = txItem(selected.g, selected.i);
+    if (!cur.widget) return;
+    const nextItem: ItemConfig = JSON.parse(JSON.stringify(cur));
+    if (!nextItem.widget) return;
+
+    let target: WidgetConfig | undefined;
+    if (nextItem.widget.type === "tabs" && Array.isArray(nextItem.widget.tabs) && nextItem.widget.tabs.length > 0) {
+      const tIdx = Math.max(0, Math.min(inspectorTabIdx, nextItem.widget.tabs.length - 1));
+      target = nextItem.widget.tabs[tIdx]?.widget;
+    } else {
+      target = nextItem.widget;
+    }
+    if (!target) return;
+
+    const nextOpts: Record<string, unknown> = { ...(target.options || {}) };
+    mutator(nextOpts, target);
+    if (Object.keys(nextOpts).length === 0) {
+      delete target.options;
+    } else {
+      target.options = nextOpts;
+    }
+
+    tx.updateItem(selected.g, selected.i, selected.g, nextItem);
+    syncState(announce);
+  }
+
+  function setMaxItems(rawVal: number) {
+    if (!Number.isFinite(rawVal)) return;
+    const clamped = Math.max(0, Math.min(MAX_ITEMS_LIMIT, Math.trunc(rawVal)));
+    mutateActiveWidgetOptions((opts) => {
+      opts.max_items = clamped;
+    }, `Rows shown: ${clamped}`);
+  }
+
+  function resetMaxItems() {
+    mutateActiveWidgetOptions((opts) => {
+      delete opts.max_items;
+    }, "Rows shown reset to default");
+  }
+
+  function toggleShowOption(key: string) {
+    if (!selectedActiveWidget || selectedShowOptions.length === 0) return;
+    const wType = selectedActiveWidget.type;
+    const showSet = resolveShowSet(selectedActiveWidget, wType);
+    const currentKeys =
+      showSet !== null
+        ? selectedShowOptions.filter((o) => showSet.has(o.key)).map((o) => o.key)
+        : selectedShowOptions.filter((o) => o.defaultOn !== false).map((o) => o.key);
+
+    let nextKeys: string[];
+    if (currentKeys.includes(key)) {
+      nextKeys = currentKeys.filter((k) => k !== key);
+      if (nextKeys.length === 0) return;
+    } else {
+      const nextSet = new Set([...currentKeys, key]);
+      nextKeys = selectedShowOptions.filter((o) => nextSet.has(o.key)).map((o) => o.key);
+    }
+
+    const fixedDefaults = SHOW_OPTIONS_BY_TYPE[wType] ? defaultShowKeys(wType) : null;
+    const matchesDefault = fixedDefaults
+      ? nextKeys.length === fixedDefaults.length && fixedDefaults.every((k, idx) => nextKeys[idx] === k)
+      : nextKeys.length === selectedShowOptions.length;
+
+    mutateActiveWidgetOptions((opts) => {
+      if (matchesDefault) {
+        delete opts.show;
+      } else {
+        opts.show = nextKeys;
+      }
+    }, "Updated visible metrics");
+  }
+
+  function resetShowOptions() {
+    mutateActiveWidgetOptions((opts) => {
+      delete opts.show;
+    }, "Visible metrics reset to default");
   }
 
   function txItem(g: number, i: number): ItemConfig {
@@ -464,6 +648,15 @@
     showToast(`“${name}” removed`);
   }
 
+  function duplicateTile(g: number, i: number) {
+    const copy = tx.duplicateItem(g, i);
+    if (!copy) return;
+    selectedID = copy.id;
+    lastTouchedName = copy.name;
+    syncState(`Added ${copy.name}`);
+    showToast(`“${copy.name}” added. Save to make it live`);
+  }
+
   function handleStudioDelete() {
     if (!studioEditLoc) return;
     removeTile(studioEditLoc.g, studioEditLoc.i);
@@ -617,6 +810,33 @@
     return null;
   });
   const selectedBounds = $derived(selected ? sizeBoundsForItem(selected.item, selected.cols) : null);
+
+  let inspectorTabIdx = $state(0);
+  $effect(() => {
+    void selectedID;
+    inspectorTabIdx = 0;
+  });
+  const selectedTabCount = $derived(
+    selected?.item.widget?.type === "tabs" && Array.isArray(selected.item.widget.tabs)
+      ? selected.item.widget.tabs.length
+      : 0
+  );
+  const safeInspectorTabIdx = $derived(
+    selectedTabCount > 0 ? Math.max(0, Math.min(inspectorTabIdx, selectedTabCount - 1)) : 0
+  );
+  const selectedActiveWidget = $derived.by((): WidgetConfig | null => {
+    const w = selected?.item.widget;
+    if (!w) return null;
+    if (w.type === "tabs" && Array.isArray(w.tabs) && w.tabs.length > 0) {
+      return w.tabs[safeInspectorTabIdx]?.widget ?? null;
+    }
+    return w;
+  });
+  const selectedShowOptions = $derived(
+    selected && !selected.item.discovered && selectedActiveWidget
+      ? showOptionsForWidget(selected.item, selectedActiveWidget)
+      : []
+  );
 
   const editStudioItem = $derived.by(() => {
     if (!studioEditLoc) return null;
@@ -852,7 +1072,7 @@
 {#if selected && selectedBounds}
   {@const it = selected.item}
   {@const isPinned = Boolean((it.x && it.x > 0) || (it.y && it.y > 0))}
-  <aside class="card inspector" aria-label={`Settings for ${it.name}`} use:dismiss={{ close: () => (selectedID = ""), escOnly: true }}>
+  <aside class="card inspector" class:left={inspectorLeft} aria-label={`Settings for ${it.name}`} use:dismiss={{ close: () => (selectedID = ""), escOnly: true }}>
     <div class="ins-head">
       <h3>{it.name}</h3>
       <button type="button" class="btn btn-secondary" onclick={() => (selectedID = "")}>Done</button>
@@ -910,6 +1130,119 @@
       </select>
     </label>
 
+    {#if !it.discovered && selectedActiveWidget}
+      {@const showMaxItems = isListCapableWidget(selectedActiveWidget)}
+      {@const hasTabPicker = it.widget?.type === "tabs" && (it.widget.tabs?.length ?? 0) > 0}
+      {#if hasTabPicker || showMaxItems || selectedShowOptions.length > 0}
+        {#if hasTabPicker && it.widget?.tabs}
+          <div class="f">
+            <span>Tab options</span>
+            <div class="ins-tabs" role="tablist" aria-label="Select tab to configure">
+              {#each it.widget.tabs as tab, tIdx}
+                <button
+                  type="button"
+                  role="tab"
+                  class="ins-tab-btn"
+                  aria-selected={safeInspectorTabIdx === tIdx}
+                  onclick={() => (inspectorTabIdx = tIdx)}
+                >
+                  {tab.label || `Tab ${tIdx + 1}`}
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
+        {#if showMaxItems}
+          {@const rawMax = selectedActiveWidget.options?.max_items}
+          {@const hasCustomMax = typeof rawMax === "number" && Number.isFinite(rawMax)}
+          {@const currentMax = hasCustomMax ? Math.max(0, Math.min(MAX_ITEMS_LIMIT, Math.trunc(rawMax))) : null}
+          {@const defaultMax = defaultRowsForWidget(selectedActiveWidget.type)}
+          <div class="f">
+            <div class="ins-label-row">
+              <span>Rows shown</span>
+              {#if hasCustomMax}
+                <button type="button" class="ins-reset" onclick={resetMaxItems}>Default</button>
+              {/if}
+            </div>
+            <div class="ins-stepper">
+              <button
+                type="button"
+                class="btn btn-secondary ins-step-btn"
+                aria-label="Decrease rows shown"
+                disabled={(currentMax ?? defaultMax) <= 0}
+                onclick={() => setMaxItems((currentMax ?? defaultMax) - 1)}
+              >−</button>
+              <input
+                class="input mono ins-step-input"
+                type="number"
+                min="0"
+                max={MAX_ITEMS_LIMIT}
+                value={currentMax ?? ""}
+                placeholder={`Default (${defaultMax})`}
+                aria-label="Rows shown"
+                onchange={(e) => {
+                  const raw = e.currentTarget.value.trim();
+                  if (raw === "") {
+                    e.currentTarget.value = "";
+                    resetMaxItems();
+                  } else {
+                    const n = Number(raw);
+                    if (Number.isFinite(n)) {
+                      const clamped = Math.max(0, Math.min(MAX_ITEMS_LIMIT, Math.trunc(n)));
+                      e.currentTarget.value = String(clamped);
+                      setMaxItems(clamped);
+                    } else {
+                      e.currentTarget.value = currentMax !== null ? String(currentMax) : "";
+                    }
+                  }
+                }}
+              />
+              <button
+                type="button"
+                class="btn btn-secondary ins-step-btn"
+                aria-label="Increase rows shown"
+                disabled={(currentMax ?? defaultMax) >= MAX_ITEMS_LIMIT}
+                onclick={() => setMaxItems((currentMax ?? defaultMax) + 1)}
+              >+</button>
+            </div>
+            {#if currentMax === 0}
+              <span class="hint">0 hides list rows (summary only).</span>
+            {/if}
+          </div>
+        {/if}
+
+        {#if selectedShowOptions.length > 0}
+          {@const showSet = resolveShowSet(selectedActiveWidget, selectedActiveWidget.type)}
+          {@const enabledCount = selectedShowOptions.filter((o) => isShowOptionEnabled(selectedActiveWidget.type, o.key, showSet)).length}
+          {@const hasCustomShow = Array.isArray(selectedActiveWidget.options?.show) && selectedActiveWidget.options.show.length > 0}
+          <div class="f">
+            <div class="ins-label-row">
+              <span>Visible metrics</span>
+              {#if hasCustomShow}
+                <button type="button" class="ins-reset" onclick={resetShowOptions}>Default</button>
+              {/if}
+            </div>
+            <div class="ins-checks" role="group" aria-label="Visible metrics">
+              {#each selectedShowOptions as opt (opt.key)}
+                {@const checked = isShowOptionEnabled(selectedActiveWidget.type, opt.key, showSet)}
+                {@const lastRemaining = checked && enabledCount <= 1}
+                <label class="ins-check" class:checked class:disabled={lastRemaining} title={lastRemaining ? "At least one metric must stay visible" : undefined}>
+                  <input
+                    type="checkbox"
+                    {checked}
+                    disabled={lastRemaining}
+                    onchange={() => toggleShowOption(opt.key)}
+                  />
+                  <span>{opt.label}</span>
+                </label>
+              {/each}
+            </div>
+          </div>
+        {/if}
+      {/if}
+    {/if}
+
     <details class="f">
       <summary>Fixed position</summary>
       <button
@@ -936,6 +1269,7 @@
         <p class="hint">A credential is saved on the server. It is never sent to the browser.</p>
       {/if}
       <button type="button" class="btn btn-secondary" onclick={() => openEditStudio(selected.g, selected.i)}>Connection, icon and more…</button>
+      <button type="button" class="btn btn-secondary" onclick={() => duplicateTile(selected.g, selected.i)}>Duplicate tile</button>
       <button type="button" class="btn btn-danger" onclick={() => removeTile(selected.g, selected.i)}>Remove tile</button>
     {/if}
   </aside>
@@ -958,7 +1292,7 @@
 <div id="edit-more" class="more-menu card" popover>
   <button type="button" popovertarget="edit-more" popovertargetaction="hide" onclick={() => { tx.addGroup("New Group", boardCols); syncState("Added group"); }}>New group</button>
   <button type="button" popovertarget="edit-more" popovertargetaction="hide" onclick={() => { showStandaloneCanvas = true; openAddStudio(-1); }}>Tile outside a group</button>
-  <button type="button" popovertarget="edit-more" popovertargetaction="hide" onclick={() => (newBoardOpen = true)}>New board</button>
+  <button type="button" popovertarget="edit-more" popovertargetaction="hide" onclick={() => { newBoardView = newBoardLevel(authMode, board.view_access); newBoardOpen = true; }}>New board</button>
   {#if isAdmin && authMode !== "none"}
     <button type="button" popovertarget="edit-more" popovertargetaction="hide" onclick={() => (shareOpen = true)}>Who can see this board</button>
   {/if}
@@ -1030,6 +1364,8 @@
   <WidgetStudioModal
     {groups}
     {boardCols}
+    boardSlug={board.slug}
+    isPublicBoard={Boolean(viewAccess?.includes("public"))}
     initialGroupIdx={studioInitialGroup}
     editGroupIdx={studioEditLoc?.g ?? null}
     editItemIdx={studioEditLoc?.i ?? null}
@@ -1077,9 +1413,11 @@
           </select>
         </label>
       </div>
-      <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
-        <input type="checkbox" bind:checked={editKiosk} /> Kiosk mode (hides the top bar and controls for everyone)
-      </label>
+      {#if isAdmin || authMode === "none"}
+        <label class="kiosk-check">
+          <input type="checkbox" bind:checked={editKiosk} /> Kiosk mode (hides the top bar and controls for everyone)
+        </label>
+      {/if}
       {#if metaErr}
         <div class="err-banner">{metaErr}</div>
       {/if}
@@ -1100,15 +1438,24 @@
       <p class="hint">Adds a board tab (<code class="mono">/b/&lt;slug&gt;</code>) to <code class="mono">deck.yaml</code>.</p>
       <label class="f">
         <span>Title</span>
-        <input class="input" bind:value={newBoardTitle} placeholder="e.g. Family, Media, Kiosk" required />
+        <!-- The address follows the title until it is edited by hand. -->
+        <input
+          class="input"
+          bind:value={() => newBoardTitle, (v) => {
+            if (newBoardSlug === slugify(newBoardTitle)) newBoardSlug = slugify(v);
+            newBoardTitle = v;
+          }}
+          placeholder="e.g. Family, Media, Kiosk"
+          required
+        />
       </label>
       <label class="f">
         <span>URL Slug (<code class="mono">a-z, 0-9, -</code>)</span>
         <input
           class="input mono"
           bind:value={newBoardSlug}
-          placeholder={newBoardTitle ? newBoardTitle.toLowerCase().replace(/[^a-z0-9]+/g, "-") : "family"}
-          pattern="^[a-z0-9-]+$"
+          placeholder="family"
+          pattern="[a-z0-9\-]+"
           required
         />
       </label>
@@ -1143,15 +1490,17 @@
         <label class="f">
           <span>Who can see it</span>
           <select class="input" bind:value={newBoardView}>
-            <option value="public">Anyone who can open Deck</option>
+            <option value="public">Anyone, without sign-in</option>
             <option value="authenticated">Signed-in people</option>
             <option value="admin">Admins only</option>
           </select>
         </label>
       </div>
-      <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
-        <input type="checkbox" bind:checked={newBoardKiosk} /> Enable Kiosk mode by default
-      </label>
+      {#if isAdmin || authMode === "none"}
+        <label class="kiosk-check">
+          <input type="checkbox" bind:checked={newBoardKiosk} /> Enable Kiosk mode by default
+        </label>
+      {/if}
       {#if newBoardErr}
         <div class="err-banner">{newBoardErr}</div>
       {/if}
@@ -1196,17 +1545,23 @@
     font-size: 12px;
   }
   .inspector {
-    position: sticky;
+    position: fixed;
     top: 12px;
+    right: 12px;
+    z-index: 45;
     width: 300px;
-    flex-shrink: 0;
-    margin: 20px 20px 0 0;
+    background: var(--pier-raised);
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
     max-height: calc(100vh - 100px);
     overflow: auto;
     padding: 16px;
     display: flex;
     flex-direction: column;
     gap: 12px;
+  }
+  .inspector.left {
+    right: auto;
+    left: 12px;
   }
   .ins-head {
     display: flex;
@@ -1263,6 +1618,89 @@
   }
   .sizes button[aria-pressed="true"] i {
     background: var(--compass);
+  }
+  .ins-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .ins-reset {
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: var(--compass-text);
+    font-size: 11px;
+    cursor: pointer;
+    text-decoration: underline;
+  }
+  .ins-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .ins-tab-btn {
+    border: 1px solid var(--rope-strong);
+    background: transparent;
+    color: var(--mist);
+    border-radius: 999px;
+    padding: 3px 9px;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .ins-tab-btn[aria-selected="true"] {
+    border-color: var(--compass);
+    background: var(--compass-wash);
+    color: var(--compass-text);
+  }
+  .ins-stepper {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .ins-step-btn {
+    min-width: 32px;
+    height: 32px;
+    padding: 0 8px;
+    font-size: 15px;
+    line-height: 1;
+  }
+  .ins-step-input {
+    flex: 1;
+    min-width: 0;
+    text-align: center;
+  }
+  .ins-checks {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .ins-check {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border: 1px solid var(--rope-strong);
+    border-radius: var(--radius-btn);
+    background: var(--well);
+    color: var(--mist);
+    font-size: 12px;
+    cursor: pointer;
+    min-width: 0;
+  }
+  .ins-check.checked {
+    border-color: var(--compass);
+    background: var(--compass-wash);
+    color: var(--foam);
+  }
+  .ins-check.disabled {
+    opacity: 0.65;
+    cursor: not-allowed;
+  }
+  .ins-check span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .dock {
     position: fixed;
@@ -1485,6 +1923,22 @@
   .et-resize-handle:hover {
     color: var(--compass-text);
   }
+  @media (pointer: coarse), (max-width: 639px) {
+    .et-resize-handle,
+    .ins-reset,
+    .ins-step-btn {
+      min-width: 36px;
+      min-height: 36px;
+    }
+    .ins-check,
+    .ins-tab-btn,
+    .inspector details summary {
+      min-height: 36px;
+    }
+    .inspector details summary {
+      line-height: 36px;
+    }
+  }
   .group-drop-hint {
     grid-column: 1 / -1;
     border: 1px dashed var(--rope-strong);
@@ -1562,7 +2016,8 @@
   }
   @media (max-width: 1023px) {
     /* the side panel becomes a bottom sheet */
-    .inspector {
+    .inspector,
+    .inspector.left {
       position: fixed;
       left: 0;
       right: 0;
@@ -1605,10 +2060,21 @@
     }
     .edit-board-grid,
     .edit-grid {
-      grid-template-columns: 1fr !important;
+      grid-template-columns: minmax(0, 1fr) !important;
     }
     .edit-tile {
       grid-column: span 1 !important;
+    }
+  }
+  .kiosk-check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+  }
+  @media (pointer: coarse), (max-width: 639px) {
+    .kiosk-check {
+      min-height: 36px;
     }
   }
 </style>

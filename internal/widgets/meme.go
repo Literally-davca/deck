@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mmcdole/gofeed"
@@ -257,9 +258,20 @@ func (m *MemeService) pickLocal(boardSlug, itemID, bucket string) (MemeEntry, er
 	}, nil
 }
 
+var memeVersion atomic.Int64
+
 // v changes with every fetch: the browser keeps showing an <img> whose address did not change.
+// Coarse clocks can repeat a timestamp, so it only ever moves forward.
 func memeImageURL(boardSlug, itemID, bucket string, at time.Time) string {
-	return fmt.Sprintf("/api/boards/%s/widgets/%s/image?b=%s&v=%d", url.PathEscape(boardSlug), url.PathEscape(itemID), url.QueryEscape(bucket), at.UnixNano())
+	v := at.UnixNano()
+	for {
+		last := memeVersion.Load()
+		v = max(v, last+1)
+		if memeVersion.CompareAndSwap(last, v) {
+			break
+		}
+	}
+	return fmt.Sprintf("/api/boards/%s/widgets/%s/image?b=%s&v=%d", url.PathEscape(boardSlug), url.PathEscape(itemID), url.QueryEscape(bucket), v)
 }
 
 func (m *MemeService) fetchMemeAPI(ctx context.Context, w *config.WidgetConfig) (MemeEntry, string, error) {

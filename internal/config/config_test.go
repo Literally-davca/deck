@@ -517,3 +517,408 @@ func TestTabSecretsFollowTheirTabNotItsPosition(t *testing.T) {
 		}
 	}
 }
+
+func TestCalendarFeedSecretsFollowFeedIdentityNotPosition(t *testing.T) {
+	feed := func(id, name, color, u string) map[string]any {
+		m := map[string]any{"color": color}
+		if id != "" {
+			m["id"] = id
+		}
+		if name != "" {
+			m["name"] = name
+		}
+		if u != "" {
+			m["url"] = u
+		}
+		return m
+	}
+	redacted := func(id, name, color string) map[string]any {
+		return map[string]any{"id": id, "name": name, "color": color, "has_url": true}
+	}
+	calItem := func(u string, feeds []map[string]any) []GroupConfig {
+		return []GroupConfig{{
+			Name: "G",
+			Items: []ItemConfig{{
+				ID:   "cal1",
+				Name: "Calendar",
+				W:    4,
+				H:    2,
+				Widget: &WidgetConfig{
+					Type:    "calendar",
+					URL:     u,
+					Options: map[string]any{"days": 14, "feeds": feeds},
+				},
+			}},
+		}}
+	}
+
+	// 1. CleanConfigForClient sets HasURL/HasSecrets and feed has_url without mutating or putting _has_url in Options.
+	rawCal := WidgetConfig{
+		Type: "calendar",
+		URL:  "https://private.lan/main.ics",
+		Options: map[string]any{
+			"feeds": []any{
+				map[string]any{"id": "f1", "name": "Work", "color": "#111", "url": "${secret:cal_work}"},
+				map[string]any{"id": "f2", "name": "Empty", "color": "#222"},
+			},
+		},
+	}
+	if !WidgetUsesServerSecret(&rawCal) {
+		t.Fatal("expected WidgetUsesServerSecret true for calendar with URL/feeds")
+	}
+	cleaned := cleanWidget(rawCal)
+	if cleaned.URL != "" || !cleaned.HasURL || !cleaned.HasSecrets {
+		t.Fatalf("expected HasURL=true HasSecrets=true URL=\"\", got %+v", cleaned)
+	}
+	if _, bad := cleaned.Options["_has_url"]; bad {
+		t.Fatal("_has_url must never be placed inside Options")
+	}
+	cleanedFeeds := cleaned.Options["feeds"].([]map[string]any)
+	if cleanedFeeds[0]["url"] != nil || cleanedFeeds[0]["has_url"] != true || cleanedFeeds[0]["id"] != "f1" {
+		t.Fatalf("unexpected cleaned feed 0: %+v", cleanedFeeds[0])
+	}
+	if cleanedFeeds[1]["has_url"] != nil {
+		t.Fatalf("expected no has_url on feed without url: %+v", cleanedFeeds[1])
+	}
+
+	// 2. Identity-based feed URL preservation across remove, reorder, rename, prepend, replace, clear_url.
+	fA := feed("work", "Work", "#111", "${secret:cal_work}")
+	fB := feed("personal", "Personal", "#222", "${secret:cal_personal}")
+	for _, tc := range []struct {
+		name string
+		next []map[string]any
+		want []string
+	}{
+		{"remove first", []map[string]any{redacted("personal", "Personal", "#222")}, []string{"${secret:cal_personal}"}},
+		{"reorder", []map[string]any{redacted("personal", "Personal", "#222"), redacted("work", "Work", "#111")}, []string{"${secret:cal_personal}", "${secret:cal_work}"}},
+		{"rename with id", []map[string]any{redacted("work", "Office", "#111"), redacted("personal", "Personal", "#222")}, []string{"${secret:cal_work}", "${secret:cal_personal}"}},
+		{"new feed first", []map[string]any{feed("new1", "Holidays", "#333", ""), redacted("work", "Work", "#111"), redacted("personal", "Personal", "#222")}, []string{"", "${secret:cal_work}", "${secret:cal_personal}"}},
+		{"replaced first", []map[string]any{feed("other", "Other", "#333", ""), redacted("personal", "Personal", "#222")}, []string{"", "${secret:cal_personal}"}},
+		{"clear_url on first", []map[string]any{{"id": "work", "name": "Work", "color": "#111", "clear_url": true}, redacted("personal", "Personal", "#222")}, []string{"", "${secret:cal_personal}"}},
+		{"no index fallback without id", []map[string]any{feed("", "Different", "#333", "")}, []string{""}},
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "deck.yaml"), []byte("version: 1\ngroups:\n  - name: G\n    items: []\n"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		mgr := NewManager(dir)
+		snap, err := mgr.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap, err = mgr.ApplyBoardLayoutWithClears("main", snap.Revision, nil, calItem("https://top.ics", []map[string]any{fA, fB}), nil); err != nil {
+			t.Fatalf("%s setup: %v", tc.name, err)
+		}
+		if snap, err = mgr.ApplyBoardLayoutWithClears("main", snap.Revision, nil, calItem("", tc.next), nil); err != nil {
+			t.Fatalf("%s save: %v", tc.name, err)
+		}
+		w := snap.Config.Groups[0].Items[0].Widget
+		if w.URL != "https://top.ics" {
+			t.Fatalf("%s: expected top-level calendar url preserved, got %q", tc.name, w.URL)
+		}
+		gotFeeds, ok := extractCalendarFeeds(w.Options["feeds"])
+		if !ok || len(gotFeeds) != len(tc.want) {
+			t.Fatalf("%s: got feeds %#v want len %d", tc.name, w.Options["feeds"], len(tc.want))
+		}
+		for i, want := range tc.want {
+			if got := strVal(gotFeeds[i]["url"]); got != want {
+				t.Fatalf("%s: feed %d url=%q want %q", tc.name, i, got, want)
+			}
+		}
+		disk, _ := os.ReadFile(mgr.MainPath())
+		if strings.Contains(string(disk), "has_url") || strings.Contains(string(disk), "clear_url") {
+			t.Fatalf("%s: internal helper keys leaked into deck.yaml:\n%s", tc.name, string(disk))
+		}
+	}
+
+	// 3. Unique name fallback when id is omitted, and NO match when name is duplicated.
+	{
+		dir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dir, "deck.yaml"), []byte("version: 1\ngroups:\n  - name: G\n    items: []\n"), 0o640)
+		mgr := NewManager(dir)
+		snap, _ := mgr.Load()
+		snap, err := mgr.ApplyBoardLayoutWithClears("main", snap.Revision, nil, calItem("", []map[string]any{
+			feed("", "Alpha", "#111", "${secret:a}"),
+			feed("", "Beta", "#222", "${secret:b}"),
+		}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err = mgr.ApplyBoardLayoutWithClears("main", snap.Revision, nil, calItem("", []map[string]any{
+			feed("", "Beta", "#222", ""),
+			feed("", "Alpha", "#111", ""),
+		}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotFeeds, _ := extractCalendarFeeds(snap.Config.Groups[0].Items[0].Widget.Options["feeds"])
+		if strVal(gotFeeds[0]["url"]) != "${secret:b}" || strVal(gotFeeds[1]["url"]) != "${secret:a}" {
+			t.Fatalf("expected unique name fallback reorder, got %+v", gotFeeds)
+		}
+
+		// Duplicate name in incoming must not match old feed by index.
+		snap, err = mgr.ApplyBoardLayoutWithClears("main", snap.Revision, nil, calItem("", []map[string]any{
+			feed("", "Beta", "#222", ""),
+			feed("", "Beta", "#333", ""),
+		}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotFeeds, _ = extractCalendarFeeds(snap.Config.Groups[0].Items[0].Widget.Options["feeds"])
+		if strVal(gotFeeds[0]["url"]) != "" || strVal(gotFeeds[1]["url"]) != "" {
+			t.Fatalf("expected duplicate name not to steal secret URL, got %+v", gotFeeds)
+		}
+	}
+
+	// 4. Calendar inside tabs + cleared[itemID]["url"] + per-feed clear_url.
+	{
+		dir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dir, "deck.yaml"), []byte("version: 1\ngroups:\n  - name: G\n    items: []\n"), 0o640)
+		mgr := NewManager(dir)
+		snap, _ := mgr.Load()
+		tabGroups := []GroupConfig{{
+			Name: "G",
+			Items: []ItemConfig{{
+				ID: "tabs1", Name: "Tabs", W: 4, H: 2,
+				Widget: &WidgetConfig{
+					Type: "tabs",
+					Tabs: []TabWidgetConfig{
+						{Label: "CalA", Widget: WidgetConfig{Type: "calendar", URL: "https://tab-a.ics", Options: map[string]any{
+							"feeds": []map[string]any{fA, fB},
+						}}},
+						{Label: "Stats", Widget: WidgetConfig{Type: "server-stats"}},
+					},
+				},
+			}},
+		}}
+		snap, err := mgr.ApplyBoardLayoutWithClears("main", snap.Revision, nil, tabGroups, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Prepend new tab and reorder feeds inside CalA while clearing fA.
+		nextTabs := []GroupConfig{{
+			Name: "G",
+			Items: []ItemConfig{{
+				ID: "tabs1", Name: "Tabs", W: 4, H: 2,
+				Widget: &WidgetConfig{
+					Type: "tabs",
+					Tabs: []TabWidgetConfig{
+						{Label: "New", Widget: WidgetConfig{Type: "calendar", URL: ""}},
+						{Label: "Stats", Widget: WidgetConfig{Type: "server-stats"}},
+						{Label: "CalA", Widget: WidgetConfig{Type: "calendar", URL: "", Options: map[string]any{
+							"feeds": []map[string]any{
+								redacted("personal", "Personal", "#222"),
+								{"id": "work", "name": "Work", "color": "#111", "clear_url": true},
+							},
+						}}},
+					},
+				},
+			}},
+		}}
+		snap, err = mgr.ApplyBoardLayoutWithClears("main", snap.Revision, nil, nextTabs, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		calTab := snap.Config.Groups[0].Items[0].Widget.Tabs[2].Widget
+		if calTab.URL != "https://tab-a.ics" {
+			t.Fatalf("expected CalA tab URL preserved, got %q", calTab.URL)
+		}
+		gotFeeds, _ := extractCalendarFeeds(calTab.Options["feeds"])
+		if strVal(gotFeeds[0]["url"]) != "${secret:cal_personal}" || strVal(gotFeeds[1]["url"]) != "" {
+			t.Fatalf("unexpected CalA tab feeds after reorder+clear: %+v", gotFeeds)
+		}
+		if snap.Config.Groups[0].Items[0].Widget.Tabs[0].Widget.URL != "" {
+			t.Fatalf("new tab should not steal URL")
+		}
+	}
+
+	// 5. Top-level cleared[itemID]["url"] clears w.URL.
+	{
+		dir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dir, "deck.yaml"), []byte("version: 1\ngroups:\n  - name: G\n    items: []\n"), 0o640)
+		mgr := NewManager(dir)
+		snap, _ := mgr.Load()
+		snap, _ = mgr.ApplyBoardLayoutWithClears("main", snap.Revision, nil, calItem("https://secret.ics", nil), nil)
+		snap, err := mgr.ApplyBoardLayoutWithClears("main", snap.Revision, nil, calItem("", nil), map[string]map[string]bool{
+			"cal1": {"url": true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.Config.Groups[0].Items[0].Widget.URL != "" {
+			t.Fatalf("expected top-level calendar URL cleared, got %q", snap.Config.Groups[0].Items[0].Widget.URL)
+		}
+	}
+}
+
+func TestCalendarSubtreeYAMLRedactionAndNonAdminValidation(t *testing.T) {
+	dir := t.TempDir()
+	initial := `version: 1
+auth:
+  mode: edit-only
+boards:
+  main:
+    title: Main
+    access:
+      view: [public]
+      edit: [role:editor]
+    groups:
+      - name: Agenda
+        items:
+          - id: cal-raw
+            name: RawCal
+            widget:
+              type: calendar
+              url: https://private.lan/raw.ics?token=abc
+              options:
+                days: 14
+                feeds:
+                  - id: f1
+                    name: Work
+                    color: "#123456"
+                    url: https://private.lan/work.ics?secret=xyz
+                  - id: f2
+                    name: SecretRef
+                    color: "#654321"
+                    url: ${secret:cal_sec}
+          - id: cal-tabs
+            name: TabCal
+            widget:
+              type: tabs
+              tabs:
+                - label: Family
+                  widget:
+                    type: calendar
+                    url: https://private.lan/family.ics?k=1
+                    options:
+                      feeds:
+                        - id: tf1
+                          name: Kids
+                          url: https://private.lan/kids.ics?k=2
+`
+	if err := os.WriteFile(filepath.Join(dir, "deck.yaml"), []byte(initial), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(dir)
+	snap, err := mgr.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	// ReadBoardSubtreeYAML redacts raw URLs (top-level, feeds, tabs) while keeping ${secret:...}.
+	subYAML, _, err := mgr.ReadBoardSubtreeYAML("main")
+	if err != nil {
+		t.Fatalf("ReadBoardSubtreeYAML: %v", err)
+	}
+	for _, leaked := range []string{"raw.ics", "work.ics", "family.ics", "kids.ics", "token=abc", "secret=xyz"} {
+		if strings.Contains(subYAML, leaked) {
+			t.Fatalf("ReadBoardSubtreeYAML leaked private URL fragment %q:\n%s", leaked, subYAML)
+		}
+	}
+	if !strings.Contains(subYAML, "${secret:cal_sec}") {
+		t.Fatalf("expected ${secret:cal_sec} kept in ReadBoardSubtreeYAML:\n%s", subYAML)
+	}
+	// Verify in-memory snapshot was NOT mutated by ReadBoardSubtreeYAML.
+	if snap.Config.Boards["main"].Groups[0].Items[0].Widget.URL != "https://private.lan/raw.ics?token=abc" {
+		t.Fatal("ReadBoardSubtreeYAML mutated in-memory snapshot")
+	}
+
+	// Non-admin edits non-secret field (days: 14 -> days: 7) in subtree YAML -> succeeds & preserves redacted raw URLs!
+	editedYAML := strings.Replace(subYAML, "days: 14", "days: 7", 1)
+	snap2, err := mgr.SaveBoardSubtreeYAML("main", snap.Revision, editedYAML)
+	if err != nil {
+		t.Fatalf("SaveBoardSubtreeYAML valid non-secret edit failed: %v\nYAML:\n%s", err, editedYAML)
+	}
+	savedW := snap2.Config.Boards["main"].Groups[0].Items[0].Widget
+	if savedW.URL != "https://private.lan/raw.ics?token=abc" {
+		t.Fatalf("SaveBoardSubtreeYAML lost raw calendar URL: %q", savedW.URL)
+	}
+	savedFeeds, _ := extractCalendarFeeds(savedW.Options["feeds"])
+	if strVal(savedFeeds[0]["url"]) != "https://private.lan/work.ics?secret=xyz" || strVal(savedFeeds[1]["url"]) != "${secret:cal_sec}" {
+		t.Fatalf("SaveBoardSubtreeYAML lost feed URLs: %+v", savedFeeds)
+	}
+	savedTabW := snap2.Config.Boards["main"].Groups[0].Items[1].Widget.Tabs[0].Widget
+	if savedTabW.URL != "https://private.lan/family.ics?k=1" {
+		t.Fatalf("SaveBoardSubtreeYAML lost tab calendar URL: %q", savedTabW.URL)
+	}
+	savedTabFeeds, _ := extractCalendarFeeds(savedTabW.Options["feeds"])
+	if strVal(savedTabFeeds[0]["url"]) != "https://private.lan/kids.ics?k=2" {
+		t.Fatalf("SaveBoardSubtreeYAML lost tab feed URL: %+v", savedTabFeeds)
+	}
+
+	// Non-admin YAML subtree save attempting to redirect feed url or drop ${secret:cal_sec} must fail!
+	badRedirectYAML := strings.Replace(editedYAML, `url: ""`, `url: https://evil.example/steal.ics`, 1)
+	if _, err := mgr.SaveBoardSubtreeYAML("main", snap2.Revision, badRedirectYAML); !errors.Is(err, ErrAdminSecretRefRequired) {
+		t.Fatalf("expected ErrAdminSecretRefRequired on YAML URL redirect, got %v", err)
+	}
+	badDropSecretYAML := strings.Replace(editedYAML, "url: ${secret:cal_sec}", `url: ""`, 1)
+	if _, err := mgr.SaveBoardSubtreeYAML("main", snap2.Revision, badDropSecretYAML); !errors.Is(err, ErrAdminSecretRefRequired) {
+		t.Fatalf("expected ErrAdminSecretRefRequired when YAML drops ${secret:...}, got %v", err)
+	}
+
+	// Non-admin redacted layout validation checks (fromRedactedLayout == true).
+	board := snap2.Config.EffectiveBoards()[0]
+	validRedacted := []GroupConfig{{
+		Name: "Agenda",
+		Items: []ItemConfig{{
+			ID: "cal-raw", Name: "RawCal",
+			Widget: &WidgetConfig{
+				Type: "calendar",
+				Options: map[string]any{
+					"days": 30,
+					"feeds": []map[string]any{
+						{"id": "f2", "name": "SecretRef", "color": "#000000", "has_url": true},
+						{"id": "f1", "name": "Work", "color": "#123456", "has_url": true, "clear_url": false},
+					},
+				},
+			},
+		}},
+	}}
+	if err := ValidateNonAdminBoardWidgetChanges(board, nil, validRedacted, true); err != nil {
+		t.Fatalf("expected valid redacted layout reorder allowed for non-admin, got %v", err)
+	}
+
+	// Reject adding a URL to a new feed, modifying feed URL, dropping a secret feed, or clear_url: true.
+	for _, bad := range []struct {
+		name  string
+		feeds []map[string]any
+		url   string
+	}{
+		{"add feed url", []map[string]any{{"id": "f1", "name": "Work", "has_url": true}, {"id": "f2", "name": "SecretRef", "has_url": true}, {"id": "f3", "name": "Evil", "url": "https://evil.lan"}}, ""},
+		{"redirect top url", []map[string]any{{"id": "f1", "name": "Work", "has_url": true}, {"id": "f2", "name": "SecretRef", "has_url": true}}, "https://evil.lan"},
+		{"drop feed with url", []map[string]any{{"id": "f1", "name": "Work", "has_url": true}}, ""},
+		{"rename feed with url", []map[string]any{{"id": "f1", "name": "Renamed", "has_url": true}, {"id": "f2", "name": "SecretRef", "has_url": true}}, ""},
+		{"clear_url true", []map[string]any{{"id": "f1", "name": "Work", "clear_url": true}, {"id": "f2", "name": "SecretRef", "has_url": true}}, ""},
+	} {
+		badGroups := []GroupConfig{{
+			Name: "Agenda",
+			Items: []ItemConfig{{
+				ID: "cal-raw", Name: "RawCal",
+				Widget: &WidgetConfig{
+					Type:    "calendar",
+					URL:     bad.url,
+					Options: map[string]any{"feeds": bad.feeds},
+				},
+			}},
+		}}
+		if err := ValidateNonAdminBoardWidgetChanges(board, nil, badGroups, true); !errors.Is(err, ErrAdminSecretRefRequired) {
+			t.Fatalf("%s: expected ErrAdminSecretRefRequired, got %v", bad.name, err)
+		}
+	}
+}
+
+// Turning off certificate checks sends a stored credential to whoever intercepts the connection.
+func TestNonAdminCannotDisableTLSVerificationOnSecretWidget(t *testing.T) {
+	existing := &BoardSpec{Items: []ItemConfig{{ID: "m", Name: "M", Widget: &WidgetConfig{
+		Type: "moorage", URL: "https://moorage.example.test", Token: "${secret:mo}",
+	}}}}
+	changed := []ItemConfig{{ID: "m", Name: "M", Widget: &WidgetConfig{
+		Type: "moorage", URL: "https://moorage.example.test", Token: "${secret:mo}",
+		Options: map[string]any{"insecure_tls": true},
+	}}}
+	for _, redacted := range []bool{true, false} {
+		if err := ValidateNonAdminBoardWidgetChanges(existing, changed, nil, redacted); err == nil {
+			t.Fatalf("editor could add insecure_tls (redacted=%v)", redacted)
+		}
+	}
+}

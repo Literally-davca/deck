@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,9 +18,12 @@ import (
 	"deck/internal/config"
 )
 
+const maxRSSCacheItems = 20
+
 type rssETagEntry struct {
 	etag         string
 	lastModified string
+	title        string
 	items        []map[string]string
 }
 
@@ -31,8 +36,9 @@ func (s *Service) evalFeedWidget(ctx context.Context, boardSlug, itemID string, 
 	switch w.Type {
 	case "rss":
 		ttl := parseDurationOr(w.Refresh, 30*time.Minute)
+		limit := rssFetchLimit(w)
 		return s.cache.GetOrFetch(ctx, "feed:rss:"+boardSlug+":"+itemID, ttl, force, func(ctx context.Context) (any, error) {
-			return s.fetchRSS(ctx, w.URL, 8)
+			return s.fetchRSS(ctx, w.URL, limit)
 		})
 	case "releases":
 		ttl := parseDurationOr(w.Refresh, 1*time.Hour)
@@ -45,6 +51,19 @@ func (s *Service) evalFeedWidget(ctx context.Context, boardSlug, itemID string, 
 			return s.fetchWeather(ctx, w)
 		})
 	case "calendar":
+		hasURL := strings.TrimSpace(w.URL) != ""
+		hasFeeds := false
+		if w.Options != nil && w.Options["feeds"] != nil {
+			if maps, ok := calICSExtractFeedMaps(w.Options["feeds"]); !ok || len(maps) > 0 {
+				hasFeeds = true
+			}
+		}
+		if hasURL || hasFeeds {
+			ttl := parseDurationOr(w.Refresh, 30*time.Minute)
+			return s.cache.GetOrFetch(ctx, "feed:cal:"+boardSlug+":"+itemID, ttl, force, func(ctx context.Context) (any, error) {
+				return s.fetchCalendarAgenda(ctx, w, secrets)
+			})
+		}
 		return CacheResult{
 			Data: map[string]any{
 				"today": time.Now().Format("2006-01-02"),
@@ -63,6 +82,23 @@ func (s *Service) evalFeedWidget(ctx context.Context, boardSlug, itemID string, 
 	default:
 		return CacheResult{Error: "unsupported feed widget"}
 	}
+}
+
+func rssFetchLimit(w *config.WidgetConfig) int {
+	if w == nil {
+		return 8
+	}
+	return optIntClamped(w.Options, "max_items", 8, 8, maxRSSCacheItems)
+}
+
+func sliceRSSItems(items []map[string]string, limit int) []map[string]string {
+	if limit <= 0 {
+		return nil
+	}
+	if limit >= len(items) {
+		return items
+	}
+	return items[:limit]
 }
 
 func (s *Service) fetchRSS(ctx context.Context, rawURL string, limit int) (any, error) {
@@ -92,7 +128,10 @@ func (s *Service) fetchRSS(ctx context.Context, rawURL string, limit int) (any, 
 		return nil, sanitizeProxyError(err)
 	}
 	if status == http.StatusNotModified && hasPrev {
-		return map[string]any{"items": prev.items}, nil
+		return map[string]any{
+			"title": prev.title,
+			"items": sliceRSSItems(prev.items, limit),
+		}, nil
 	}
 	if status < 200 || status >= 300 {
 		return nil, fmt.Errorf("RSS feed HTTP %d", status)
@@ -104,7 +143,7 @@ func (s *Service) fetchRSS(ctx context.Context, rawURL string, limit int) (any, 
 	}
 	var items []map[string]string
 	for _, it := range feed.Items {
-		if len(items) >= limit {
+		if len(items) >= maxRSSCacheItems {
 			break
 		}
 		safeLink := ""
@@ -121,48 +160,11 @@ func (s *Service) fetchRSS(ctx context.Context, rawURL string, limit int) (any, 
 	rssETags[u.String()] = rssETagEntry{
 		etag:         hdr.Get("ETag"),
 		lastModified: hdr.Get("Last-Modified"),
+		title:        feed.Title,
 		items:        items,
 	}
 	rssCacheMu.Unlock()
-	return map[string]any{"title": feed.Title, "items": items}, nil
-}
-
-func (s *Service) fetchReleases(ctx context.Context, w *config.WidgetConfig, secrets *config.Secrets) (any, error) {
-	repo := optStr(w.Options, "repo", "")
-	if repo == "" && w.URL != "" {
-		repo = w.URL
-	}
-	repo = strings.TrimPrefix(strings.TrimSpace(repo), "https://github.com/")
-	repo = strings.Trim(repo, "/")
-	if !strings.Contains(repo, "/") {
-		return nil, errors.New("releases widget expects repo owner/name")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/"+repo+"/releases?per_page=5", nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "Deck/1.0")
-	if tok, _ := config.InterpolateString(w.Token, secrets, nil); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
-	}
-	body, _, status, err := s.cache.FetchLimited(ctx, req, MaxUpstreamBodyBytes)
-	if err != nil {
-		return nil, sanitizeProxyError(err)
-	}
-	if status < 200 || status >= 300 {
-		return nil, fmt.Errorf("GitHub releases HTTP %d", status)
-	}
-	var raw []struct {
-		TagName     string `json:"tag_name"`
-		Name        string `json:"name"`
-		HTMLURL     string `json:"html_url"`
-		PublishedAt string `json:"published_at"`
-	}
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, err
-	}
-	return map[string]any{"repo": repo, "releases": raw}, nil
+	return map[string]any{"title": feed.Title, "items": sliceRSSItems(items, limit)}, nil
 }
 
 func (s *Service) fetchWeather(ctx context.Context, w *config.WidgetConfig) (any, error) {
@@ -198,4 +200,124 @@ func optStr(m map[string]any, k, def string) string {
 		return strings.TrimSpace(v)
 	}
 	return def
+}
+
+func optBool(m map[string]any, k string, def bool) bool {
+	if m == nil {
+		return def
+	}
+	v, ok := m[k]
+	if !ok || v == nil {
+		return def
+	}
+	switch b := v.(type) {
+	case bool:
+		return b
+	case string:
+		switch strings.ToLower(strings.TrimSpace(b)) {
+		case "true", "1", "yes", "on":
+			return true
+		case "false", "0", "no", "off":
+			return false
+		}
+	}
+	return def
+}
+
+func optIntClamped(m map[string]any, k string, def, minVal, maxVal int) int {
+	if m == nil {
+		return def
+	}
+	v, ok := m[k]
+	if !ok || v == nil {
+		return def
+	}
+	var parsed int
+	switch n := v.(type) {
+	case int:
+		parsed = n
+	case int64:
+		parsed = int(n)
+	case int32:
+		parsed = int(n)
+	case uint64:
+		if n > math.MaxInt {
+			parsed = maxVal
+		} else {
+			parsed = int(n)
+		}
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return def
+		}
+		parsed = int(n)
+	case float32:
+		f := float64(n)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return def
+		}
+		parsed = int(f)
+	case string:
+		s := strings.TrimSpace(n)
+		if s == "" {
+			return def
+		}
+		p, err := strconv.Atoi(s)
+		if err != nil {
+			return def
+		}
+		parsed = p
+	default:
+		return def
+	}
+	if parsed < minVal {
+		return minVal
+	}
+	if parsed > maxVal {
+		return maxVal
+	}
+	return parsed
+}
+
+func optFloat(m map[string]any, k string, def float64) float64 {
+	if m == nil {
+		return def
+	}
+	v, ok := m[k]
+	if !ok || v == nil {
+		return def
+	}
+	switch n := v.(type) {
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return def
+		}
+		return n
+	case float32:
+		f := float64(n)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return def
+		}
+		return f
+	case int:
+		return float64(n)
+	case int64:
+		return float64(n)
+	case int32:
+		return float64(n)
+	case uint64:
+		return float64(n)
+	case string:
+		s := strings.TrimSpace(n)
+		if s == "" {
+			return def
+		}
+		p, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsNaN(p) || math.IsInf(p, 0) {
+			return def
+		}
+		return p
+	default:
+		return def
+	}
 }

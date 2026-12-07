@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"deck/internal/config"
 )
@@ -52,5 +53,12 @@ func TestBeszelReportsWhyTheAccountWasRefused(t *testing.T) {
 	_, err := s.getBeszelToken(context.Background(), hub.URL, "me@example.com", "nope", true)
 	if err == nil || !strings.Contains(err.Error(), "wrong email or password") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestMemeVersionAdvancesOnAFrozenClock(t *testing.T) {
+	at := time.Now()
+	if memeImageURL("main", "m", "d", at) == memeImageURL("main", "m", "d", at) {
+		t.Fatal("two fetches within one clock tick share an image address")
 	}
 }

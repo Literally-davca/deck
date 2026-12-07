@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata" // the image is FROM scratch: no system zone database
 
 	"deck/internal/api"
 	"deck/internal/audit"

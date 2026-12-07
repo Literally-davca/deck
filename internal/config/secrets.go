@@ -103,6 +103,11 @@ func WidgetUsesServerSecret(w *WidgetConfig) bool {
 	if strings.TrimSpace(w.APIKey) != "" || strings.TrimSpace(w.Password) != "" || strings.TrimSpace(w.Token) != "" || len(w.Headers) > 0 {
 		return true
 	}
+	if strings.EqualFold(strings.TrimSpace(w.Type), "calendar") {
+		if strings.TrimSpace(w.URL) != "" || calendarFeedsHaveURL(w.Options) {
+			return true
+		}
+	}
 	for ok, ov := range w.Options {
 		low := strings.ToLower(ok)
 		if (strings.Contains(low, "secret") || strings.Contains(low, "token") || strings.Contains(low, "password") || strings.Contains(low, "apikey") || strings.Contains(low, "api_key")) && fmt.Sprint(ov) != "" {
@@ -131,12 +136,222 @@ func stringMapsEqual(a, b map[string]string) bool {
 
 func isSecretOrTargetOptionKey(k string) bool {
 	low := strings.ToLower(strings.TrimSpace(k))
-	for _, tok := range []string{"secret", "token", "password", "apikey", "api_key", "auth", "header", "url", "endpoint", "host", "target", "socket", "webhook", "body"} {
+	for _, tok := range []string{"secret", "token", "password", "apikey", "api_key", "auth", "header", "url", "endpoint", "host", "target", "socket", "webhook", "body", "insecure"} {
 		if strings.Contains(low, tok) {
 			return true
 		}
 	}
 	return false
+}
+
+func strVal(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+func boolVal(v any) bool {
+	switch b := v.(type) {
+	case bool:
+		return b
+	case string:
+		return strings.EqualFold(strings.TrimSpace(b), "true")
+	default:
+		return false
+	}
+}
+
+func extractCalendarFeeds(raw any) ([]map[string]any, bool) {
+	if raw == nil {
+		return nil, true
+	}
+	switch s := raw.(type) {
+	case []map[string]any:
+		out := make([]map[string]any, len(s))
+		for i, m := range s {
+			out[i] = m
+		}
+		return out, true
+	case []any:
+		out := make([]map[string]any, 0, len(s))
+		for _, el := range s {
+			switch m := el.(type) {
+			case map[string]any:
+				out = append(out, m)
+			case map[string]string:
+				conv := make(map[string]any, len(m))
+				for k, v := range m {
+					conv[k] = v
+				}
+				out = append(out, conv)
+			default:
+				return nil, false
+			}
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func calendarFeedsHaveURL(opts map[string]any) bool {
+	if opts == nil {
+		return false
+	}
+	feeds, ok := extractCalendarFeeds(opts["feeds"])
+	if !ok {
+		return false
+	}
+	for _, f := range feeds {
+		if strings.TrimSpace(strVal(f["url"])) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func matchCalendarFeedMaps(oldFeeds, newFeeds []map[string]any) []int {
+	res := make([]int, len(newFeeds))
+	for i := range res {
+		res[i] = -1
+	}
+	used := make([]bool, len(oldFeeds))
+	oldNameCount := map[string]int{}
+	newNameCount := map[string]int{}
+	for _, of := range oldFeeds {
+		if nm := strings.TrimSpace(strVal(of["name"])); nm != "" {
+			oldNameCount[nm]++
+		}
+	}
+	for _, nf := range newFeeds {
+		if nm := strings.TrimSpace(strVal(nf["name"])); nm != "" {
+			newNameCount[nm]++
+		}
+	}
+	for i, nf := range newFeeds {
+		nid := strings.TrimSpace(strVal(nf["id"]))
+		if nid == "" {
+			continue
+		}
+		for j, of := range oldFeeds {
+			if used[j] {
+				continue
+			}
+			if strings.TrimSpace(strVal(of["id"])) == nid {
+				res[i] = j
+				used[j] = true
+				break
+			}
+		}
+	}
+	for i, nf := range newFeeds {
+		if res[i] != -1 {
+			continue
+		}
+		nnm := strings.TrimSpace(strVal(nf["name"]))
+		if nnm == "" || oldNameCount[nnm] != 1 || newNameCount[nnm] != 1 {
+			continue
+		}
+		for j, of := range oldFeeds {
+			if used[j] {
+				continue
+			}
+			if strings.TrimSpace(strVal(of["name"])) == nnm {
+				res[i] = j
+				used[j] = true
+				break
+			}
+		}
+	}
+	return res
+}
+
+func calendarFeedsMatchForNonAdmin(exOpts, inOpts map[string]any, fromRedactedLayout bool) bool {
+	var rawEx, rawIn any
+	if exOpts != nil {
+		rawEx = exOpts["feeds"]
+	}
+	if inOpts != nil {
+		rawIn = inOpts["feeds"]
+	}
+	exFeeds, okEx := extractCalendarFeeds(rawEx)
+	inFeeds, okIn := extractCalendarFeeds(rawIn)
+	if !okEx || !okIn {
+		return false
+	}
+	matches := matchCalendarFeedMaps(exFeeds, inFeeds)
+	matchedOld := make([]bool, len(exFeeds))
+	for i, inFeed := range inFeeds {
+		if boolVal(inFeed["clear_url"]) {
+			return false
+		}
+		inURL := strings.TrimSpace(strVal(inFeed["url"]))
+		exIdx := matches[i]
+		if exIdx < 0 {
+			if inURL != "" {
+				return false
+			}
+			for fk, fv := range inFeed {
+				if fk == "has_url" || fk == "clear_url" || fk == "url" {
+					continue
+				}
+				if valueHasSecretOrEnvRef(fv) || isSecretOrTargetOptionKey(fk) {
+					return false
+				}
+			}
+			continue
+		}
+		matchedOld[exIdx] = true
+		exFeed := exFeeds[exIdx]
+		exURL := strings.TrimSpace(strVal(exFeed["url"]))
+		if exURL != "" {
+			if strings.TrimSpace(strVal(inFeed["id"])) != strings.TrimSpace(strVal(exFeed["id"])) ||
+				strings.TrimSpace(strVal(inFeed["name"])) != strings.TrimSpace(strVal(exFeed["name"])) {
+				return false
+			}
+			if inURL != exURL {
+				if inURL != "" {
+					return false
+				}
+				if !fromRedactedLayout && ContainsSecretOrEnvRef(exURL) {
+					return false
+				}
+			}
+		} else if inURL != "" {
+			return false
+		}
+		for fk, fv := range inFeed {
+			if fk == "has_url" || fk == "clear_url" || fk == "url" {
+				continue
+			}
+			if valueHasSecretOrEnvRef(fv) || isSecretOrTargetOptionKey(fk) {
+				ev, exists := exFeed[fk]
+				if !exists || fmt.Sprintf("%v", ev) != fmt.Sprintf("%v", fv) {
+					return false
+				}
+			}
+		}
+		if !fromRedactedLayout {
+			for fk, ev := range exFeed {
+				if fk == "has_url" || fk == "clear_url" || fk == "url" {
+					continue
+				}
+				if valueHasSecretOrEnvRef(ev) || isSecretOrTargetOptionKey(fk) {
+					fv, exists := inFeed[fk]
+					if !exists || fmt.Sprintf("%v", ev) != fmt.Sprintf("%v", fv) {
+						return false
+					}
+				}
+			}
+		}
+	}
+	for j, exFeed := range exFeeds {
+		if !matchedOld[j] && strings.TrimSpace(strVal(exFeed["url"])) != "" {
+			return false
+		}
+	}
+	return true
 }
 
 func widgetMatchesForNonAdmin(existing, incoming *WidgetConfig, fromRedactedLayout bool) bool {
@@ -146,7 +361,16 @@ func widgetMatchesForNonAdmin(existing, incoming *WidgetConfig, fromRedactedLayo
 	if !strings.EqualFold(strings.TrimSpace(existing.Type), strings.TrimSpace(incoming.Type)) {
 		return false
 	}
-	if strings.TrimSpace(existing.URL) != strings.TrimSpace(incoming.URL) {
+	isCal := strings.EqualFold(strings.TrimSpace(existing.Type), "calendar")
+	exU, inU := strings.TrimSpace(existing.URL), strings.TrimSpace(incoming.URL)
+	if isCal {
+		if exU != inU {
+			allowRedacted := inU == "" && exU != "" && (fromRedactedLayout || !ContainsSecretOrEnvRef(exU))
+			if !allowRedacted {
+				return false
+			}
+		}
+	} else if exU != inU {
 		return false
 	}
 	if strings.TrimSpace(existing.Socket) != strings.TrimSpace(incoming.Socket) {
@@ -180,7 +404,15 @@ func widgetMatchesForNonAdmin(existing, incoming *WidgetConfig, fromRedactedLayo
 			return false
 		}
 	}
+	if isCal {
+		if !calendarFeedsMatchForNonAdmin(existing.Options, incoming.Options, fromRedactedLayout) {
+			return false
+		}
+	}
 	for ok, ov := range incoming.Options {
+		if isCal && ok == "feeds" {
+			continue
+		}
 		if valueHasSecretOrEnvRef(ov) || isSecretOrTargetOptionKey(ok) {
 			exVal, exists := existing.Options[ok]
 			if !exists || fmt.Sprintf("%v", exVal) != fmt.Sprintf("%v", ov) {
@@ -190,6 +422,9 @@ func widgetMatchesForNonAdmin(existing, incoming *WidgetConfig, fromRedactedLayo
 	}
 	if !fromRedactedLayout {
 		for ok, exVal := range existing.Options {
+			if isCal && ok == "feeds" {
+				continue
+			}
 			if valueHasSecretOrEnvRef(exVal) || isSecretOrTargetOptionKey(ok) {
 				inVal, exists := incoming.Options[ok]
 				if !exists || fmt.Sprintf("%v", exVal) != fmt.Sprintf("%v", inVal) {
@@ -255,30 +490,20 @@ func ValidateNonAdminBoardWidgetChanges(existingBoard *BoardSpec, newItems []Ite
 			return nil
 		}
 
-		if fromRedactedLayout {
-			var secretOwner *WidgetConfig
-			if exByID != nil && WidgetUsesServerSecret(exByID.Widget) {
-				secretOwner = exByID.Widget
-			} else if exByName != nil && WidgetUsesServerSecret(exByName.Widget) {
-				secretOwner = exByName.Widget
-			}
-			if secretOwner != nil {
-				if !widgetMatchesForNonAdmin(secretOwner, in.Widget, true) {
-					return ErrAdminSecretRefRequired
-				}
-				return nil
-			}
-			if WidgetHasSecretOrEnvRef(in.Widget) {
+		var secretOwner *WidgetConfig
+		if exByID != nil && WidgetUsesServerSecret(exByID.Widget) {
+			secretOwner = exByID.Widget
+		} else if exByName != nil && WidgetUsesServerSecret(exByName.Widget) {
+			secretOwner = exByName.Widget
+		}
+		if secretOwner != nil {
+			if !widgetMatchesForNonAdmin(secretOwner, in.Widget, fromRedactedLayout) {
 				return ErrAdminSecretRefRequired
 			}
 			return nil
 		}
-
-		// YAML subtree save: any secret/env placeholder on an incoming widget must match an existing widget identically.
 		if WidgetHasSecretOrEnvRef(in.Widget) {
-			if ex == nil || ex.Widget == nil || !widgetMatchesForNonAdmin(ex.Widget, in.Widget, false) {
-				return ErrAdminSecretRefRequired
-			}
+			return ErrAdminSecretRefRequired
 		}
 		return nil
 	}
@@ -522,9 +747,22 @@ func cleanItems(in []ItemConfig) []ItemConfig {
 	return out
 }
 
+// IsRedactedOptionKey reports whether a widget option is kept away from browsers.
+func IsRedactedOptionKey(k string) bool {
+	low := strings.ToLower(k)
+	return strings.Contains(low, "secret") || strings.Contains(low, "token") || strings.Contains(low, "password") || strings.Contains(low, "apikey")
+}
+
 func cleanWidget(w WidgetConfig) WidgetConfig {
 	wc := w
-	wc.HasSecrets = wc.APIKey != "" || wc.Password != "" || wc.Token != "" || len(wc.Headers) > 0
+	isCal := strings.EqualFold(strings.TrimSpace(wc.Type), "calendar")
+	wc.HasUsername = wc.Username != ""
+	wc.HasSecrets = wc.HasUsername || wc.APIKey != "" || wc.Password != "" || wc.Token != "" || len(wc.Headers) > 0
+	if isCal && strings.TrimSpace(wc.URL) != "" {
+		wc.HasURL = true
+		wc.HasSecrets = true
+		wc.URL = ""
+	}
 	wc.APIKey = ""
 	wc.Username = ""
 	wc.Password = ""
@@ -533,10 +771,29 @@ func cleanWidget(w WidgetConfig) WidgetConfig {
 	if len(wc.Options) > 0 {
 		cleanOpts := make(map[string]any, len(wc.Options))
 		for ok, ov := range wc.Options {
-			low := strings.ToLower(ok)
-			if strings.Contains(low, "secret") || strings.Contains(low, "token") || strings.Contains(low, "password") || strings.Contains(low, "apikey") {
+			if IsRedactedOptionKey(ok) {
 				wc.HasSecrets = true
 				continue
+			}
+			if isCal && ok == "feeds" {
+				if feeds, okFeeds := extractCalendarFeeds(ov); okFeeds {
+					cleanedFeeds := make([]map[string]any, 0, len(feeds))
+					for _, f := range feeds {
+						cf := make(map[string]any, 4)
+						for _, keepKey := range []string{"id", "name", "color"} {
+							if v, exists := f[keepKey]; exists {
+								cf[keepKey] = v
+							}
+						}
+						if strings.TrimSpace(strVal(f["url"])) != "" {
+							cf["has_url"] = true
+							wc.HasSecrets = true
+						}
+						cleanedFeeds = append(cleanedFeeds, cf)
+					}
+					cleanOpts["feeds"] = cleanedFeeds
+					continue
+				}
 			}
 			cleanOpts[ok] = ov
 		}
@@ -546,6 +803,7 @@ func cleanWidget(w WidgetConfig) WidgetConfig {
 		wc.Tabs = make([]TabWidgetConfig, len(w.Tabs))
 		for ti, tb := range w.Tabs {
 			wc.Tabs[ti] = TabWidgetConfig{
+				ID:     tb.ID,
 				Label:  tb.Label,
 				Widget: cleanWidget(tb.Widget),
 			}

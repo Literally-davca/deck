@@ -130,6 +130,14 @@ CREATE TABLE IF NOT EXISTS personal_bookmarks (
 	created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_bookmarks_user ON personal_bookmarks(username, sort_order);
+CREATE TABLE IF NOT EXISTS user_notes (
+	user_id TEXT NOT NULL,
+	board_slug TEXT NOT NULL,
+	item_id TEXT NOT NULL,
+	content TEXT NOT NULL DEFAULT '',
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (user_id, board_slug, item_id)
+);
 `
 	_, err := db.Exec(schema)
 	return err
@@ -214,4 +222,67 @@ func (d *DB) DeletePersonalBookmark(ctx context.Context, username, id string) er
 		return sql.ErrNoRows
 	}
 	return nil
+}
+
+// UserNote stores a signed-in user's private markdown note for a specific board widget item.
+type UserNote struct {
+	UserID    string `json:"-"`
+	BoardSlug string `json:"board_slug"`
+	ItemID    string `json:"item_id"`
+	Content   string `json:"content"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
+// GetUserNote returns the private note scoped to (userID, boardSlug, itemID).
+// It preserves lazy zero-DB semantics by returning (UserNote{}, false, nil) without creating deck.db when !d.Exists().
+func (d *DB) GetUserNote(ctx context.Context, userID, boardSlug, itemID string) (UserNote, bool, error) {
+	if d == nil || !d.Exists() {
+		return UserNote{}, false, nil
+	}
+	if userID == "" || boardSlug == "" || itemID == "" {
+		return UserNote{}, false, nil
+	}
+	db, err := d.Open()
+	if err != nil {
+		return UserNote{}, false, err
+	}
+	var note UserNote
+	err = db.QueryRowContext(ctx,
+		`SELECT user_id, board_slug, item_id, content, updated_at FROM user_notes WHERE user_id = ? AND board_slug = ? AND item_id = ?`,
+		userID, boardSlug, itemID,
+	).Scan(&note.UserID, &note.BoardSlug, &note.ItemID, &note.Content, &note.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return UserNote{}, false, nil
+	}
+	if err != nil {
+		return UserNote{}, false, err
+	}
+	return note, true, nil
+}
+
+// UpsertUserNote inserts or updates a signed-in user's private note, opening deck.db lazily and enforcing 0600 permissions.
+func (d *DB) UpsertUserNote(ctx context.Context, note UserNote) error {
+	if d == nil {
+		return errors.New("store: nil db")
+	}
+	if note.UserID == "" || note.BoardSlug == "" || note.ItemID == "" {
+		return errors.New("store: user_id, board_slug, and item_id are required")
+	}
+	db, err := d.Open()
+	if err != nil {
+		return err
+	}
+	if note.UpdatedAt <= 0 {
+		note.UpdatedAt = time.Now().Unix()
+	}
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO user_notes (user_id, board_slug, item_id, content, updated_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(user_id, board_slug, item_id) DO UPDATE SET
+			content = excluded.content,
+			updated_at = excluded.updated_at`,
+		note.UserID, note.BoardSlug, note.ItemID, note.Content, note.UpdatedAt,
+	)
+	d.TightenPermissions()
+	return err
 }

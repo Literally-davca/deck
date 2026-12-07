@@ -80,6 +80,29 @@ auth:
 				t.Fatalf("anonymous must not get edit_access: %s", rec.Body.String())
 			}
 
+			// Kiosk hides the controls for everyone, so only an admin decides it.
+			kiosk := func(group, value string) *httptest.ResponseRecorder {
+				return do(group, "PUT", "/api/boards/main", `{"revision":"`+cfgMgr.Snapshot().Revision+`","title":"Main","kiosk":`+value+`}`)
+			}
+			if rec := kiosk("editors", "true"); rec.Code != http.StatusForbidden {
+				t.Fatalf("editor turning kiosk on: want 403, got %d %s", rec.Code, rec.Body.String())
+			}
+			if rec := kiosk("editors", "false"); rec.Code != http.StatusOK {
+				t.Fatalf("editor saving settings with unchanged kiosk: %d %s", rec.Code, rec.Body.String())
+			}
+			if rec := do("editors", "POST", "/api/boards", `{"revision":"`+cfgMgr.Snapshot().Revision+`","slug":"wall","title":"Wall","kiosk":true}`); rec.Code != http.StatusForbidden {
+				t.Fatalf("editor creating a kiosk board: want 403, got %d %s", rec.Code, rec.Body.String())
+			}
+			if rec := kiosk("admins", "true"); rec.Code != http.StatusOK {
+				t.Fatalf("admin turning kiosk on: %d %s", rec.Code, rec.Body.String())
+			}
+			if rec := kiosk("editors", "false"); rec.Code != http.StatusForbidden {
+				t.Fatalf("editor turning kiosk off: want 403, got %d %s", rec.Code, rec.Body.String())
+			}
+			if rec := kiosk("admins", "false"); rec.Code != http.StatusOK {
+				t.Fatalf("admin turning kiosk off: %d %s", rec.Code, rec.Body.String())
+			}
+
 			// Auto height is written, and gone again once switched off.
 			for _, fit := range []string{"true", "false"} {
 				body := `{"revision":"` + cfgMgr.Snapshot().Revision + `","groups":[{"name":"A","items":[{"id":"t1","name":"T","fit":` + fit + `}]}]}`
@@ -92,7 +115,7 @@ auth:
 				}
 			}
 
-			if rec := do("", "GET", "/api/admin/discovery/containers", "");rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
+			if rec := do("", "GET", "/api/admin/discovery/containers", ""); rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
 				t.Fatalf("anonymous container list: got %d %s", rec.Code, rec.Body.String())
 			}
 			if rec := do("editors", "GET", "/api/admin/discovery/containers", ""); rec.Code != http.StatusOK {

@@ -247,13 +247,23 @@ func (s *Service) fetchHomeAssistantState(ctx context.Context, cfg *config.DeckC
 	return res, nil
 }
 
-// ExecuteWidgetAction triggers a server-side action for `home-assistant` or `action` (webhook/wol) widgets.
+// ActionParams carries optional per-action parameters for multi-control widgets like ha-room.
+type ActionParams struct {
+	EntityID string `json:"entity_id"`
+}
+
+// ExecuteWidgetAction triggers a server-side action for `home-assistant`, `ha-room`, or `action` (webhook/wol) widgets.
 func (s *Service) ExecuteWidgetAction(ctx context.Context, cfg *config.DeckConfig, secrets *config.Secrets, boardSlug string, item *config.ItemConfig) (map[string]any, error) {
-	return s.ExecuteWidgetActionTab(ctx, cfg, secrets, boardSlug, item, 0)
+	return s.ExecuteWidgetActionTabWithParams(ctx, cfg, secrets, boardSlug, item, 0, ActionParams{})
 }
 
 // ExecuteWidgetActionTab triggers a server-side action, resolving child tab actions when item.Widget.Type == "tabs".
 func (s *Service) ExecuteWidgetActionTab(ctx context.Context, cfg *config.DeckConfig, secrets *config.Secrets, boardSlug string, item *config.ItemConfig, tabIdx int) (map[string]any, error) {
+	return s.ExecuteWidgetActionTabWithParams(ctx, cfg, secrets, boardSlug, item, tabIdx, ActionParams{})
+}
+
+// ExecuteWidgetActionTabWithParams triggers a server-side action with optional parameters, resolving child tab actions when item.Widget.Type == "tabs".
+func (s *Service) ExecuteWidgetActionTabWithParams(ctx context.Context, cfg *config.DeckConfig, secrets *config.Secrets, boardSlug string, item *config.ItemConfig, tabIdx int, params ActionParams) (map[string]any, error) {
 	if item == nil || item.Widget == nil {
 		return nil, errors.New("widget has no action")
 	}
@@ -267,12 +277,15 @@ func (s *Service) ExecuteWidgetActionTab(ctx context.Context, cfg *config.DeckCo
 		}
 		childW := w.Tabs[tabIdx].Widget
 		childItem := *item
+		childItem.ID = fmt.Sprintf("%s_tab_%d", item.ID, tabIdx)
 		childItem.Widget = &childW
-		return s.ExecuteWidgetActionTab(ctx, cfg, secrets, boardSlug, &childItem, 0)
+		return s.ExecuteWidgetActionTabWithParams(ctx, cfg, secrets, boardSlug, &childItem, 0, params)
 	}
 	switch w.Type {
 	case "home-assistant":
 		return s.execHAAction(ctx, cfg, secrets, boardSlug, item)
+	case "ha-room":
+		return s.execHARoomAction(ctx, cfg, secrets, boardSlug, item, params.EntityID)
 	case "action":
 		return s.execActionTile(ctx, secrets, w)
 	default:

@@ -56,8 +56,13 @@ type MoorageStack struct {
 
 type MoorageCheck struct {
 	Name   string `json:"name"`
-	Status string `json:"status"`
+	Status string `json:"status"` // up | down, where down only means "not up"
+	// up | down | pending | paused | silenced | maintenance | unknown
+	MonitorStatus string `json:"monitorStatus,omitempty"`
 }
+
+// MoorageTimeout is generous: Moorage samples container stats while it builds the summary.
+const MoorageTimeout = 20 * time.Second
 
 // FetchMoorageSummary fetches Moorage's read-only integration summary either over a local
 // Unix domain socket (moorage.sock / widget.sock) or HTTP Bearer endpoint.
@@ -72,10 +77,10 @@ func FetchMoorageSummary(ctx context.Context, socketPath, baseURL, token string)
 				return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "unix", socketPath)
 			},
 		}
-		client = &http.Client{Timeout: 5 * time.Second, Transport: tr}
+		client = &http.Client{Timeout: MoorageTimeout, Transport: tr}
 		target = "http://unix/api/integrations/summary"
 	} else if strings.TrimSpace(baseURL) != "" {
-		client = &http.Client{Timeout: 5 * time.Second}
+		client = &http.Client{Timeout: MoorageTimeout}
 		target = strings.TrimRight(strings.TrimSpace(baseURL), "/") + "/api/integrations/summary"
 	} else {
 		return MoorageSummary{}, errors.New("moorage socket or url must be configured")

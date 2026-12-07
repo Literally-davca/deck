@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -107,6 +108,8 @@ func (s *Server) Handler() http.Handler {
 	// Widgets, Actions, Preview, Meme Cadence & Icons
 	mux.HandleFunc("GET /api/boards/{slug}/widgets/{id}", s.handleGetWidget)
 	mux.HandleFunc("POST /api/boards/{slug}/widgets/{id}/action", s.withCSRF(s.handleWidgetAction))
+	mux.HandleFunc("GET /api/boards/{slug}/widgets/{id}/note", s.handleGetWidgetNote)
+	mux.HandleFunc("PUT /api/boards/{slug}/widgets/{id}/note", s.withCSRF(s.handlePutWidgetNote))
 	mux.HandleFunc("GET /api/boards/{slug}/items/{id}/proxy/{endpoint}", s.handleProxyEndpoint)
 	mux.HandleFunc("POST /api/boards/{slug}/widgets/{id}/next", s.withCSRF(s.handleMemeNext))
 	mux.HandleFunc("GET /api/boards/{slug}/widgets/{id}/image", s.handleMemeImage)
@@ -143,6 +146,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/admin/users/{username}", s.requireAdmin(s.withCSRF(s.handleDeleteUser)))
 	mux.HandleFunc("POST /api/admin/sessions/rotate", s.requireAdmin(s.withCSRF(s.handleRotateSessions)))
 	mux.HandleFunc("GET /api/admin/secrets", s.requireEditor(s.handleListSecrets))
+	mux.HandleFunc("GET /api/admin/credentials", s.requireAdmin(s.handleListSignIns))
 	mux.HandleFunc("POST /api/admin/secrets", s.requireAdmin(s.withCSRF(s.handleSetSecret)))
 	mux.HandleFunc("GET /api/admin/audit", s.requireAdmin(s.handleGetAudit))
 	mux.Handle("GET /api/events", s.sse)
@@ -694,6 +698,7 @@ func (s *Server) handleGetBoard(w http.ResponseWriter, r *http.Request) {
 }
 
 type layoutTabInput struct {
+	ID     string            `json:"id"`
 	Label  string            `json:"label"`
 	Widget layoutWidgetInput `json:"widget"`
 }
@@ -718,6 +723,7 @@ type layoutWidgetInput struct {
 	Confirm      bool                     `json:"confirm"`
 	ConfirmText  string                   `json:"confirm_text"`
 	ClearSecrets []string                 `json:"clear_secrets"`
+	ClearURL     bool                     `json:"clear_url"`
 	Fields       []config.WidgetFieldSpec `json:"fields"`
 	Tabs         []layoutTabInput         `json:"tabs"`
 	Options      map[string]any           `json:"options"`
@@ -745,6 +751,7 @@ type layoutItemInput struct {
 	X            *int               `json:"x"`
 	Y            *int               `json:"y"`
 	Discovered   bool               `json:"discovered"`
+	CopyFrom     string             `json:"copy_from"`
 	Widget       *layoutWidgetInput `json:"widget"`
 }
 
@@ -759,6 +766,10 @@ type layoutGroupInput struct {
 }
 
 func convertWidgetInput(w *layoutWidgetInput, itemName string, validateSecretRefs bool) (*config.WidgetConfig, error) {
+	return convertWidgetInputMode(w, itemName, validateSecretRefs, false)
+}
+
+func convertWidgetInputMode(w *layoutWidgetInput, itemName string, validateSecretRefs, inTab bool) (*config.WidgetConfig, error) {
 	if validateSecretRefs {
 		for _, pair := range []struct {
 			field string
@@ -785,13 +796,14 @@ func convertWidgetInput(w *layoutWidgetInput, itemName string, validateSecretRef
 	if len(w.Tabs) > 0 {
 		tabs = make([]config.TabWidgetConfig, len(w.Tabs))
 		for ti, tb := range w.Tabs {
-			tw, err := convertWidgetInput(&tb.Widget, fmt.Sprintf("%s/%s", itemName, tb.Label), validateSecretRefs)
+			tw, err := convertWidgetInputMode(&tb.Widget, fmt.Sprintf("%s/%s", itemName, tb.Label), validateSecretRefs, true)
 			if err != nil {
 				return nil, err
 			}
-			tabs[ti] = config.TabWidgetConfig{Label: tb.Label, Widget: *tw}
+			tabs[ti] = config.TabWidgetConfig{ID: tb.ID, Label: tb.Label, Widget: *tw}
 		}
 	}
+	opts := sanitizeWidgetOptionsInput(w, inTab)
 	return &config.WidgetConfig{
 		Type:         w.Type,
 		URL:          w.URL,
@@ -813,8 +825,64 @@ func convertWidgetInput(w *layoutWidgetInput, itemName string, validateSecretRef
 		ConfirmText:  w.ConfirmText,
 		Fields:       w.Fields,
 		Tabs:         tabs,
-		Options:      w.Options,
+		Options:      opts,
 	}, nil
+}
+
+func sanitizeWidgetOptionsInput(w *layoutWidgetInput, inTab bool) map[string]any {
+	if w == nil {
+		return nil
+	}
+	isCal := strings.EqualFold(strings.TrimSpace(w.Type), "calendar")
+	urlCleared := w.ClearURL
+	for _, cf := range w.ClearSecrets {
+		if cf == "url" {
+			urlCleared = true
+			break
+		}
+	}
+	if len(w.Options) == 0 {
+		if isCal && inTab && urlCleared {
+			return map[string]any{"clear_url": true}
+		}
+		return w.Options
+	}
+	opts := make(map[string]any, len(w.Options))
+	for k, v := range w.Options {
+		if isCal && k == "has_url" {
+			continue
+		}
+		if isCal && k == "feeds" && v != nil {
+			if cleaned, ok := sanitizeCalendarFeedsOption(v); ok {
+				opts[k] = cleaned
+				continue
+			}
+		}
+		opts[k] = v
+	}
+	if isCal && inTab && urlCleared {
+		opts["clear_url"] = true
+	}
+	return opts
+}
+
+func sanitizeCalendarFeedsOption(raw any) ([]map[string]any, bool) {
+	feeds, ok := extractCalendarFeedMaps(raw)
+	if !ok {
+		return nil, false
+	}
+	out := make([]map[string]any, 0, len(feeds))
+	for _, f := range feeds {
+		cf := make(map[string]any, len(f))
+		for k, v := range f {
+			if k == "has_url" {
+				continue
+			}
+			cf[k] = v
+		}
+		out = append(out, cf)
+	}
+	return out, true
 }
 
 func convertLayoutItem(it layoutItemInput, cleared map[string]map[string]bool, validateSecretRefs bool) (config.ItemConfig, error) {
@@ -842,14 +910,18 @@ func convertLayoutItem(it layoutItemInput, cleared map[string]map[string]bool, v
 		MaxH:         it.MaxH,
 		X:            it.X,
 		Y:            it.Y,
+		CopyFrom:     it.CopyFrom,
 	}
 	if it.Widget != nil {
-		if cleared != nil && len(it.Widget.ClearSecrets) > 0 && it.ID != "" {
+		if cleared != nil && it.ID != "" && (len(it.Widget.ClearSecrets) > 0 || it.Widget.ClearURL) {
 			if cleared[it.ID] == nil {
 				cleared[it.ID] = map[string]bool{}
 			}
 			for _, cf := range it.Widget.ClearSecrets {
 				cleared[it.ID][cf] = true
+			}
+			if it.Widget.ClearURL {
+				cleared[it.ID]["url"] = true
 			}
 		}
 		wc, err := convertWidgetInput(it.Widget, it.Name, validateSecretRefs)
@@ -930,7 +1002,12 @@ func (s *Server) handleUpdateBoardLayout(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	isAdmin := auth.CanAdmin(act) || (snap != nil && strings.EqualFold(snap.Config.Auth.Mode, "none"))
-	if !isAdmin {
+	if isAdmin {
+		s.fillCopies(b, items, cleared)
+		for gi := range groups {
+			s.fillCopies(b, groups[gi].Items, cleared)
+		}
+	} else {
 		if len(cleared) > 0 {
 			writeErr(w, http.StatusForbidden, "Admin access required to clear widget secrets")
 			return
@@ -980,6 +1057,10 @@ func (s *Server) handleCreateBoard(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid board payload")
+		return
+	}
+	if req.Kiosk && !auth.CanAdmin(act) && !strings.EqualFold(snap.Config.Auth.Mode, "none") {
+		writeErr(w, http.StatusForbidden, "Admin access required to change kiosk mode")
 		return
 	}
 	newSnap, err := s.cfgMgr.CreateBoardWithMeta(req.Revision, req.Slug, config.BoardMetaUpdate{
@@ -1032,6 +1113,11 @@ func (s *Server) handleUpdateBoardSettings(w http.ResponseWriter, r *http.Reques
 	}
 	if (req.ViewAccess != nil || req.EditAccess != nil) && !auth.CanAdmin(act) && snap != nil && !strings.EqualFold(snap.Config.Auth.Mode, "none") {
 		writeErr(w, http.StatusForbidden, "Admin access required to change board visibility")
+		return
+	}
+	// The settings dialog always sends kiosk, so only a change needs admin.
+	if req.Kiosk != nil && *req.Kiosk != b.Kiosk && !auth.CanAdmin(act) && snap != nil && !strings.EqualFold(snap.Config.Auth.Mode, "none") {
+		writeErr(w, http.StatusForbidden, "Admin access required to change kiosk mode")
 		return
 	}
 	newSnap, err := s.cfgMgr.UpdateBoardMeta(req.Revision, b.Slug, config.BoardMetaPatch{
@@ -1482,9 +1568,9 @@ func (s *Server) handleListIcons(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleUploadIcon(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, widgets.MaxIconUploadBytes+32*1024)
-	if err := r.ParseMultipartForm(widgets.MaxIconUploadBytes + 32*1024); err != nil {
-		writeErr(w, http.StatusBadRequest, "Icon exceeds 512 KB upload limit or invalid multipart payload")
+	r.Body = http.MaxBytesReader(w, r.Body, widgets.MaxIconArchiveBytes+32*1024)
+	if err := r.ParseMultipartForm(widgets.MaxIconArchiveBytes + 32*1024); err != nil {
+		writeErr(w, http.StatusBadRequest, "Upload exceeds 5 MB or is not a valid multipart payload")
 		return
 	}
 	f, hdr, err := r.FormFile("file")
@@ -1493,12 +1579,12 @@ func (s *Server) handleUploadIcon(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, widgets.MaxIconUploadBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(f, widgets.MaxIconArchiveBytes))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	info, err := s.widgets.SaveCustomIcon(hdr.Filename, raw)
+	info, err := s.widgets.SaveIconUpload(hdr.Filename, raw)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -1523,6 +1609,144 @@ func (s *Server) handleDeleteIcon(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *Server) resolveNotesTarget(b *config.BoardSpec, itemID, tabParam string) (string, string, bool) {
+	it := s.findItemInBoard(b, itemID)
+	if it == nil || it.Widget == nil {
+		return "", "", false
+	}
+	if it.Widget.Type == "tabs" {
+		if len(it.Widget.Tabs) == 0 {
+			return "", "", false
+		}
+		tabIdx, _ := strconv.Atoi(tabParam)
+		if tabIdx < 0 || tabIdx >= len(it.Widget.Tabs) {
+			tabIdx = 0
+		}
+		return it.Widget.Tabs[tabIdx].Widget.Type, it.ID + ":tab:" + tabNoteKey(it.Widget.Tabs, tabIdx), true
+	}
+	return it.Widget.Type, it.ID, true
+}
+
+// tabNoteKey keeps a note with its tab. A tab without an id keeps the position key used before ids existed.
+func tabNoteKey(tabs []config.TabWidgetConfig, i int) string {
+	if tabs[i].ID != "" {
+		return tabs[i].ID
+	}
+	pos := strconv.Itoa(i)
+	for _, t := range tabs {
+		if t.ID == pos {
+			return "p" + pos
+		}
+	}
+	return pos
+}
+
+func (s *Server) handleGetWidgetNote(w http.ResponseWriter, r *http.Request) {
+	act, snap, b, ok := s.findAuthorizedBoard(r, false)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "Board not found")
+		return
+	}
+	wType, scopedID, found := s.resolveNotesTarget(b, r.PathValue("id"), r.URL.Query().Get("tab"))
+	if !found || wType != "notes" {
+		writeErr(w, http.StatusNotFound, "Notes widget not found")
+		return
+	}
+	if b.Kiosk || act.KioskBoard != "" || r.URL.Query().Get("kiosk") == "1" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"authenticated": false,
+			"kiosk":         true,
+			"content":       "",
+		})
+		return
+	}
+	if !act.Authenticated || strings.TrimSpace(act.Subject) == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"authenticated": false,
+			"auth_mode":     snap.Config.Auth.Mode,
+			"content":       "",
+		})
+		return
+	}
+	note, exists, err := s.db.GetUserNote(r.Context(), act.Subject, b.Slug, scopedID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !exists {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"authenticated": true,
+			"board_slug":    b.Slug,
+			"item_id":       scopedID,
+			"content":       "",
+			"updated_at":    int64(0),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authenticated": true,
+		"board_slug":    note.BoardSlug,
+		"item_id":       note.ItemID,
+		"content":       note.Content,
+		"updated_at":    note.UpdatedAt,
+	})
+}
+
+func (s *Server) handlePutWidgetNote(w http.ResponseWriter, r *http.Request) {
+	act, _, b, ok := s.findAuthorizedBoard(r, false)
+	if act.KioskBoard != "" || (ok && b != nil && (b.Kiosk || r.URL.Query().Get("kiosk") == "1")) {
+		writeErr(w, http.StatusForbidden, "Notes cannot be modified in Kiosk mode")
+		return
+	}
+	if !act.Authenticated || strings.TrimSpace(act.Subject) == "" {
+		writeErr(w, http.StatusUnauthorized, "Authentication required")
+		return
+	}
+	if !ok {
+		writeErr(w, http.StatusNotFound, "Board not found")
+		return
+	}
+	wType, scopedID, found := s.resolveNotesTarget(b, r.PathValue("id"), r.URL.Query().Get("tab"))
+	if !found {
+		writeErr(w, http.StatusNotFound, "Notes widget not found")
+		return
+	}
+	if wType != "notes" {
+		writeErr(w, http.StatusBadRequest, "Widget is not a notes widget")
+		return
+	}
+	var req struct {
+		Content string `json:"content"`
+	}
+	// JSON escaping can grow a 16 KiB note up to six times.
+	if err := json.NewDecoder(io.LimitReader(r.Body, 6*16384+1024)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid note JSON payload")
+		return
+	}
+	if len([]byte(req.Content)) > 16384 {
+		writeErr(w, http.StatusBadRequest, "Note exceeds 16 KiB limit")
+		return
+	}
+	note := store.UserNote{
+		UserID:    act.Subject,
+		BoardSlug: b.Slug,
+		ItemID:    scopedID,
+		Content:   req.Content,
+		UpdatedAt: time.Now().Unix(),
+	}
+	if err := s.db.UpsertUserNote(r.Context(), note); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authenticated": true,
+		"board_slug":    note.BoardSlug,
+		"item_id":       note.ItemID,
+		"content":       note.Content,
+		"updated_at":    note.UpdatedAt,
+	})
+}
+
 func (s *Server) handleWidgetAction(w http.ResponseWriter, r *http.Request) {
 	act, snap, b, ok := s.findAuthorizedBoard(r, false)
 	if !ok {
@@ -1538,32 +1762,51 @@ func (s *Server) handleWidgetAction(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "Widget not found")
 		return
 	}
+	var body struct {
+		Tab      *int   `json:"tab"`
+		EntityID string `json:"entity_id"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
+	}
 	tabIdx := 0
+	if body.Tab != nil {
+		tabIdx = *body.Tab
+	}
 	if qTab := r.URL.Query().Get("tab"); qTab != "" {
 		tabIdx, _ = strconv.Atoi(qTab)
-	} else if r.Body != nil {
-		var body struct {
-			Tab *int `json:"tab"`
-		}
-		if json.NewDecoder(io.LimitReader(r.Body, 1024)).Decode(&body) == nil && body.Tab != nil {
-			tabIdx = *body.Tab
-		}
 	}
 	childAllowViewers := false
+	resolvedType := it.Widget.Type
 	if it.Widget.Type == "tabs" && len(it.Widget.Tabs) > 0 {
 		if tabIdx < 0 || tabIdx >= len(it.Widget.Tabs) {
 			tabIdx = 0
 		}
 		childAllowViewers = it.Widget.Tabs[tabIdx].Widget.AllowViewers
+		resolvedType = it.Widget.Tabs[tabIdx].Widget.Type
 	}
 	canAct := auth.CanEditBoard(act, snap.Config, b) || it.Widget.AllowViewers || childAllowViewers
 	if !canAct {
 		writeErr(w, http.StatusForbidden, "Edit access required for this widget action")
 		return
 	}
-	res, err := s.widgets.ExecuteWidgetActionTab(r.Context(), snap.Config, snap.Secrets, b.Slug, it, tabIdx)
+	params := widgets.ActionParams{
+		EntityID: strings.TrimSpace(body.EntityID),
+	}
+	res, err := s.widgets.ExecuteWidgetActionTabWithParams(r.Context(), snap.Config, snap.Secrets, b.Slug, it, tabIdx, params)
 	if err != nil {
 		s.recordAudit(r, fallback(act.Subject, "viewer"), "widget.action.failed", it.ID, err.Error())
+		if resolvedType == "ha-room" {
+			msg := err.Error()
+			switch {
+			case strings.Contains(msg, "not configured in this ha-room widget"), strings.Contains(msg, "cannot be toggled"):
+				writeErr(w, http.StatusForbidden, msg)
+				return
+			case strings.Contains(msg, "valid entity_id is required"), strings.Contains(msg, "options.entities"):
+				writeErr(w, http.StatusBadRequest, msg)
+				return
+			}
+		}
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -1605,6 +1848,7 @@ func (s *Server) handlePreviewWidget(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Item             layoutItemInput   `json:"item"`
 		EphemeralSecrets map[string]string `json:"ephemeral_secrets"`
+		Board            string            `json:"board"` // set to test with the tile's stored credentials
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil || req.Item.Widget == nil {
 		writeErr(w, http.StatusBadRequest, "widget payload is required")
@@ -1633,6 +1877,19 @@ func (s *Server) handlePreviewWidget(w http.ResponseWriter, r *http.Request) {
 			sec.Keys[k] = v
 		}
 	}
+	if isAdmin && req.Board != "" {
+		for _, b := range snap.Config.EffectiveBoards() {
+			if b.Slug == req.Board {
+				stored := s.findItemInBoard(b, req.Item.ID)
+				if stored == nil && item.CopyFrom != "" {
+					stored = s.findItemInBoard(b, item.CopyFrom)
+				}
+				if stored != nil {
+					useStoredCredentials(item.Widget, stored.Widget)
+				}
+			}
+		}
+	}
 	if item.Widget != nil && item.Widget.Type == "tabs" {
 		res := s.widgets.EvaluateWidgetTab(r.Context(), snap.Config, sec, &config.BoardSpec{Slug: "_preview"}, &item, 0, true)
 		writeJSON(w, http.StatusOK, res)
@@ -1640,6 +1897,311 @@ func (s *Server) handlePreviewWidget(w http.ResponseWriter, r *http.Request) {
 	}
 	res := s.widgets.PreviewWidget(r.Context(), snap.Config, sec, &item)
 	writeJSON(w, http.StatusOK, res)
+}
+
+// useStoredCredentials fills the blank credentials of a draft from the saved widget, but only for
+// the same destination: the preview runs while an address is still being typed.
+func useStoredCredentials(draft, stored *config.WidgetConfig) {
+	if draft == nil || stored == nil || draft.Type != stored.Type || draft.Socket != stored.Socket {
+		return
+	}
+	if strings.EqualFold(draft.Type, "calendar") {
+		if strings.TrimSpace(draft.URL) != "" && draft.URL != stored.URL {
+			return
+		}
+		if calendarDraftHasNewExplicitFeedURL(draft, stored) {
+			return
+		}
+	} else if draft.URL != stored.URL {
+		return
+	}
+	fillCredentials(draft, stored, nil)
+}
+
+// fillCredentials copies what browsers never receive from a stored widget into the blanks of dst.
+func fillCredentials(dst, src *config.WidgetConfig, skip map[string]bool) {
+	for _, f := range []struct {
+		name string
+		dst  *string
+		src  string
+	}{
+		{"api_key", &dst.APIKey, src.APIKey},
+		{"username", &dst.Username, src.Username},
+		{"password", &dst.Password, src.Password},
+		{"token", &dst.Token, src.Token},
+	} {
+		if !skip[f.name] {
+			*f.dst = fallback(*f.dst, f.src)
+		}
+	}
+	if len(dst.Headers) == 0 && !skip["headers"] {
+		dst.Headers = src.Headers
+	}
+	if strings.EqualFold(dst.Type, "calendar") && strings.EqualFold(src.Type, "calendar") {
+		if !skip["url"] && strings.TrimSpace(dst.URL) == "" && strings.TrimSpace(src.URL) != "" {
+			dst.URL = src.URL
+		}
+		fillCalendarFeedCredentials(dst, src)
+	}
+	for k, v := range src.Options {
+		if _, ok := dst.Options[k]; !ok && config.IsRedactedOptionKey(k) {
+			if dst.Options == nil {
+				dst.Options = map[string]any{}
+			}
+			dst.Options[k] = v
+		}
+	}
+	if len(dst.Tabs) != len(src.Tabs) {
+		return
+	}
+	for i := range dst.Tabs {
+		d, s := &dst.Tabs[i].Widget, &src.Tabs[i].Widget
+		if d.Type == s.Type && d.Socket == s.Socket &&
+			(d.URL == s.URL || (strings.EqualFold(d.Type, "calendar") && strings.TrimSpace(d.URL) == "" && !calendarDraftHasNewExplicitFeedURL(d, s))) {
+			fillCredentials(d, s, nil)
+		}
+	}
+}
+
+func optMapStr(m map[string]any, k string) string {
+	if m == nil {
+		return ""
+	}
+	if s, ok := m[k].(string); ok {
+		return s
+	}
+	return ""
+}
+
+func optMapBool(m map[string]any, k string) bool {
+	if m == nil {
+		return false
+	}
+	switch b := m[k].(type) {
+	case bool:
+		return b
+	case string:
+		return strings.EqualFold(strings.TrimSpace(b), "true")
+	default:
+		return false
+	}
+}
+
+func extractCalendarFeedMaps(raw any) ([]map[string]any, bool) {
+	if raw == nil {
+		return nil, true
+	}
+	switch s := raw.(type) {
+	case []map[string]any:
+		out := make([]map[string]any, len(s))
+		for i, m := range s {
+			out[i] = m
+		}
+		return out, true
+	case []any:
+		out := make([]map[string]any, 0, len(s))
+		for _, el := range s {
+			switch m := el.(type) {
+			case map[string]any:
+				out = append(out, m)
+			case map[string]string:
+				conv := make(map[string]any, len(m))
+				for k, v := range m {
+					conv[k] = v
+				}
+				out = append(out, conv)
+			default:
+				return nil, false
+			}
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+// matchCalendarFeedMapsByIdentity matches dstFeeds against srcFeeds strictly by id first,
+// then unique non-empty name (never by array index).
+func matchCalendarFeedMapsByIdentity(srcFeeds, dstFeeds []map[string]any) []int {
+	res := make([]int, len(dstFeeds))
+	for i := range res {
+		res[i] = -1
+	}
+	used := make([]bool, len(srcFeeds))
+	srcNameCount := map[string]int{}
+	dstNameCount := map[string]int{}
+	for _, sf := range srcFeeds {
+		if nm := strings.TrimSpace(optMapStr(sf, "name")); nm != "" {
+			srcNameCount[nm]++
+		}
+	}
+	for _, df := range dstFeeds {
+		if nm := strings.TrimSpace(optMapStr(df, "name")); nm != "" {
+			dstNameCount[nm]++
+		}
+	}
+	for i, df := range dstFeeds {
+		did := strings.TrimSpace(optMapStr(df, "id"))
+		if did == "" {
+			continue
+		}
+		for j, sf := range srcFeeds {
+			if used[j] {
+				continue
+			}
+			if strings.TrimSpace(optMapStr(sf, "id")) == did {
+				res[i] = j
+				used[j] = true
+				break
+			}
+		}
+	}
+	for i, df := range dstFeeds {
+		if res[i] != -1 {
+			continue
+		}
+		dnm := strings.TrimSpace(optMapStr(df, "name"))
+		if dnm == "" || srcNameCount[dnm] != 1 || dstNameCount[dnm] != 1 {
+			continue
+		}
+		for j, sf := range srcFeeds {
+			if used[j] {
+				continue
+			}
+			if strings.TrimSpace(optMapStr(sf, "name")) == dnm {
+				res[i] = j
+				used[j] = true
+				break
+			}
+		}
+	}
+	return res
+}
+
+func calendarDraftHasNewExplicitFeedURL(draft, stored *config.WidgetConfig) bool {
+	if draft == nil || draft.Options == nil {
+		return false
+	}
+	dstFeeds, okDst := extractCalendarFeedMaps(draft.Options["feeds"])
+	if !okDst || len(dstFeeds) == 0 {
+		return false
+	}
+	var srcFeeds []map[string]any
+	if stored != nil && stored.Options != nil {
+		srcFeeds, _ = extractCalendarFeedMaps(stored.Options["feeds"])
+	}
+	matches := matchCalendarFeedMapsByIdentity(srcFeeds, dstFeeds)
+	for i, df := range dstFeeds {
+		du := strings.TrimSpace(optMapStr(df, "url"))
+		if du == "" {
+			continue
+		}
+		srcIdx := matches[i]
+		if srcIdx < 0 {
+			return true
+		}
+		if strings.TrimSpace(optMapStr(srcFeeds[srcIdx], "url")) != du {
+			return true
+		}
+	}
+	return false
+}
+
+func fillCalendarFeedCredentials(dst, src *config.WidgetConfig) {
+	if dst == nil || src == nil || dst.Options == nil || src.Options == nil {
+		return
+	}
+	rawDst, ok := dst.Options["feeds"]
+	if !ok || rawDst == nil {
+		return
+	}
+	dstFeeds, okDst := extractCalendarFeedMaps(rawDst)
+	srcFeeds, okSrc := extractCalendarFeedMaps(src.Options["feeds"])
+	if !okDst || !okSrc || len(dstFeeds) == 0 || len(srcFeeds) == 0 {
+		return
+	}
+	matches := matchCalendarFeedMapsByIdentity(srcFeeds, dstFeeds)
+	cloned := make([]map[string]any, len(dstFeeds))
+	for i, df := range dstFeeds {
+		cf := make(map[string]any, len(df))
+		for k, v := range df {
+			if k == "has_url" {
+				continue
+			}
+			cf[k] = v
+		}
+		if srcIdx := matches[i]; srcIdx >= 0 && !optMapBool(cf, "clear_url") {
+			if strings.TrimSpace(optMapStr(cf, "url")) == "" {
+				if su := strings.TrimSpace(optMapStr(srcFeeds[srcIdx], "url")); su != "" {
+					cf["url"] = su
+				}
+			}
+		}
+		cloned[i] = cf
+	}
+	dst.Options["feeds"] = cloned
+}
+
+// fillCopies gives duplicated tiles the credentials of the tile they came from. Admins only:
+// otherwise an editor could point a copy at their own server and collect the password.
+func (s *Server) fillCopies(b *config.BoardSpec, items []config.ItemConfig, cleared map[string]map[string]bool) {
+	for i := range items {
+		it := &items[i]
+		if it.CopyFrom == "" || it.Widget == nil || s.findItemInBoard(b, it.ID) != nil {
+			continue
+		}
+		if src := s.findItemInBoard(b, it.CopyFrom); src != nil && src.Widget != nil && src.Widget.Type == it.Widget.Type {
+			fillCredentials(it.Widget, src.Widget, cleared[it.ID])
+		}
+	}
+}
+
+type signIn struct {
+	Board    string `json:"board"`
+	Item     string `json:"item"`
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Field    string `json:"field,omitempty"`
+	Secret   string `json:"secret,omitempty"`
+	Username string `json:"username,omitempty"`
+}
+
+// handleListSignIns tells an admin which tiles already have a sign-in, so another tile can reuse it.
+// Only ${secret:…} / ${ENV} references are returned, never a value written straight into the config.
+func (s *Server) handleListSignIns(w http.ResponseWriter, _ *http.Request) {
+	out := []signIn{}
+	ref := func(v string) string {
+		if config.IsValidSecretRef(v) {
+			return strings.TrimSpace(v)
+		}
+		return ""
+	}
+	if snap := s.cfgMgr.Snapshot(); snap != nil && snap.Config != nil {
+		for _, b := range snap.Config.EffectiveBoards() {
+			items := append([]config.ItemConfig{}, b.Items...)
+			for _, g := range b.Groups {
+				items = append(items, g.Items...)
+			}
+			for _, it := range items {
+				wc := it.Widget
+				if wc == nil {
+					continue
+				}
+				si := signIn{Board: b.Slug, Item: it.ID, Name: it.Name, Type: wc.Type, Username: ref(wc.Username)}
+				for _, f := range [][2]string{{"password", wc.Password}, {"token", wc.Token}, {"api_key", wc.APIKey}} {
+					if v := ref(f[1]); v != "" {
+						si.Field, si.Secret = f[0], v
+						break
+					}
+				}
+				if si.Secret != "" || si.Username != "" {
+					out = append(out, si)
+				}
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Board+"/"+out[i].Name < out[j].Board+"/"+out[j].Name })
+	writeJSON(w, http.StatusOK, map[string]any{"sign_ins": out})
 }
 
 func (s *Server) handleListPinnedLinks(w http.ResponseWriter, r *http.Request) {

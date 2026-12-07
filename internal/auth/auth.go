@@ -662,8 +662,18 @@ func (s *Service) DeleteLocalUser(ctx context.Context, username string) error {
 			return ErrLastAdmin
 		}
 	}
-	_, err = db.ExecContext(ctx, `DELETE FROM users WHERE username = ?`, username)
-	return err
+	// Sessions and passkeys cascade; notes and bookmarks are keyed by name only, so a new account
+	// with the same name would inherit them.
+	for _, q := range []string{
+		`DELETE FROM user_notes WHERE user_id = ?`,
+		`DELETE FROM personal_bookmarks WHERE username = ?`,
+		`DELETE FROM users WHERE username = ?`,
+	} {
+		if _, err := db.ExecContext(ctx, q, username); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func deriveForwardAuthRole(user string, groups []string, cfg *config.DeckConfig) string {

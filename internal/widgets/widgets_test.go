@@ -3,6 +3,8 @@ package widgets
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -571,5 +573,156 @@ func TestRound3ProxmoxHeaderCaseAndTailscaleConnectedToControl(t *testing.T) {
 	m := tsRes.Data.(map[string]any)
 	if m["online"] != 2 || m["total"] != 3 {
 		t.Fatalf("expected 2/3 online (connectedToControl=true + legacy fallback, excluding connectedToControl=false), got %+v", m)
+	}
+}
+
+func TestSharedOptionHelpers(t *testing.T) {
+	if optBool(nil, "x", true) != true {
+		t.Fatal("nil map should return default")
+	}
+	m := map[string]any{
+		"b_true":  true,
+		"b_str":   "true",
+		"b_off":   "false",
+		"b_bad":   "maybe",
+		"i_int":   12,
+		"i_f64":   float64(15),
+		"i_str":   "25",
+		"i_low":   -3,
+		"i_nan":   math.NaN(),
+		"f_f64":   3.14,
+		"f_int":   7,
+		"f_str":   "2.5",
+		"f_inf":   math.Inf(1),
+		"f_blank": " ",
+	}
+	if !optBool(m, "b_true", false) || !optBool(m, "b_str", false) || optBool(m, "b_off", true) || !optBool(m, "b_bad", true) {
+		t.Fatal("optBool mismatch")
+	}
+	if got := optIntClamped(m, "i_int", 8, 8, 20); got != 12 {
+		t.Fatalf("i_int=%d", got)
+	}
+	if got := optIntClamped(m, "i_f64", 8, 8, 20); got != 15 {
+		t.Fatalf("i_f64=%d", got)
+	}
+	if got := optIntClamped(m, "i_str", 8, 8, 20); got != 20 {
+		t.Fatalf("i_str clamped=%d", got)
+	}
+	if got := optIntClamped(m, "i_low", 8, 5, 20); got != 5 {
+		t.Fatalf("i_low clamped=%d", got)
+	}
+	if got := optIntClamped(m, "i_nan", 8, 5, 20); got != 8 {
+		t.Fatalf("i_nan=%d", got)
+	}
+	if got := optFloat(m, "f_f64", 1.0); got != 3.14 {
+		t.Fatalf("f_f64=%v", got)
+	}
+	if got := optFloat(m, "f_int", 1.0); got != 7.0 {
+		t.Fatalf("f_int=%v", got)
+	}
+	if got := optFloat(m, "f_str", 1.0); got != 2.5 {
+		t.Fatalf("f_str=%v", got)
+	}
+	if got := optFloat(m, "f_inf", 1.5); got != 1.5 {
+		t.Fatalf("f_inf=%v", got)
+	}
+	if got := optFloat(m, "f_blank", 2.0); got != 2.0 {
+		t.Fatalf("f_blank=%v", got)
+	}
+}
+
+func TestRSSMaxItemsAndETag304Slicing(t *testing.T) {
+	var rssXML strings.Builder
+	rssXML.WriteString(`<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Homelab Feed</title>`)
+	for i := 1; i <= 25; i++ {
+		rssXML.WriteString(fmt.Sprintf(`<item><title>Item %d</title><link>https://example.lan/%d</link><pubDate>Mon, 02 Jan 2026 15:04:05 GMT</pubDate></item>`, i, i))
+	}
+	rssXML.WriteString(`</channel></rss>`)
+
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Header.Get("If-None-Match") == `"v1"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"v1"`)
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(rssXML.String()))
+	}))
+	defer srv.Close()
+
+	svc := NewService(t.TempDir())
+	board := &config.BoardSpec{Slug: "main"}
+
+	// 1. Default max_items (omitted) -> returns 8 items while caching 20.
+	res8 := svc.EvaluateWidget(context.Background(), &config.DeckConfig{}, nil, board, &config.ItemConfig{
+		ID:     "rss-1",
+		Widget: &config.WidgetConfig{Type: "rss", URL: srv.URL},
+	}, true)
+	if res8.Error != "" {
+		t.Fatalf("rss default err: %s", res8.Error)
+	}
+	m8 := res8.Data.(map[string]any)
+	if m8["title"] != "Homelab Feed" || len(m8["items"].([]map[string]string)) != 8 {
+		t.Fatalf("expected title + 8 items, got %+v", m8)
+	}
+
+	// 2. Increase max_items to 14 -> upstream returns 304 Not Modified -> sliced to 14 + preserves title!
+	res14 := svc.EvaluateWidget(context.Background(), &config.DeckConfig{}, nil, board, &config.ItemConfig{
+		ID:     "rss-1",
+		Widget: &config.WidgetConfig{Type: "rss", URL: srv.URL, Options: map[string]any{"max_items": 14}},
+	}, true)
+	if res14.Error != "" {
+		t.Fatalf("rss 304 err: %s", res14.Error)
+	}
+	m14 := res14.Data.(map[string]any)
+	if m14["title"] != "Homelab Feed" || len(m14["items"].([]map[string]string)) != 14 {
+		t.Fatalf("expected title + 14 items on 304, got %+v", m14)
+	}
+
+	// 3. max_items > 20 (e.g., 30) -> capped at 20 even on 304 Not Modified.
+	res30 := svc.EvaluateWidget(context.Background(), &config.DeckConfig{}, nil, board, &config.ItemConfig{
+		ID:     "rss-1",
+		Widget: &config.WidgetConfig{Type: "rss", URL: srv.URL, Options: map[string]any{"max_items": 30}},
+	}, true)
+	if res30.Error != "" {
+		t.Fatalf("rss 304 cap err: %s", res30.Error)
+	}
+	m30 := res30.Data.(map[string]any)
+	if len(m30["items"].([]map[string]string)) != 20 {
+		t.Fatalf("expected 20 items max on max_items=30, got %d", len(m30["items"].([]map[string]string)))
+	}
+	if calls != 3 {
+		t.Fatalf("expected 3 HTTP calls (1x 200 + 2x 304), got %d", calls)
+	}
+
+	// 4. Releases widget respects max_items per_page query param (via github.go).
+	var gotPerPage string
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/org/app/commits":
+			gotPerPage = r.URL.Query().Get("per_page")
+			_, _ = w.Write([]byte(`[{"sha":"1234567","commit":{"message":"init","committer":{"date":"2026-03-01T00:00:00Z"}}}]`))
+		case "/repos/org/app/contents":
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ghSrv.Close()
+	oldAPI := githubAPI
+	githubAPI = ghSrv.URL
+	defer func() { githubAPI = oldAPI }()
+
+	relRes := svc.EvaluateWidget(context.Background(), &config.DeckConfig{}, nil, board, &config.ItemConfig{
+		ID:     "rel-1",
+		Widget: &config.WidgetConfig{Type: "releases", URL: "org/app", Options: map[string]any{"max_items": 12}},
+	}, true)
+	if relRes.Error != "" {
+		t.Fatalf("releases err: %s", relRes.Error)
+	}
+	if gotPerPage != "12" {
+		t.Fatalf("expected releases per_page=12, got %q", gotPerPage)
 	}
 }

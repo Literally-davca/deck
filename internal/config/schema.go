@@ -212,12 +212,14 @@ type ItemConfig struct {
 	X            *int          `yaml:"x,omitempty" json:"x,omitempty"`
 	Y            *int          `yaml:"y,omitempty" json:"y,omitempty"`
 	SourceFile   string        `yaml:"-" json:"source_file,omitempty"`
+	CopyFrom     string        `yaml:"-" json:"copy_from,omitempty"` // unsaved duplicate: id of the tile it came from
 	Discovered   bool          `yaml:"-" json:"discovered,omitempty"`
 	Widget       *WidgetConfig `yaml:"widget,omitempty" json:"widget,omitempty"`
 }
 
 // TabWidgetConfig represents one sub-widget tab inside a stacked `type: tabs` card.
 type TabWidgetConfig struct {
+	ID     string       `yaml:"id,omitempty" json:"id,omitempty"` // keeps personal notes with the tab
 	Label  string       `yaml:"label" json:"label"`
 	Widget WidgetConfig `yaml:"widget" json:"widget"`
 }
@@ -246,6 +248,8 @@ type WidgetConfig struct {
 	Tabs         []TabWidgetConfig `yaml:"tabs,omitempty" json:"tabs,omitempty"`
 	Options      map[string]any    `yaml:"options,omitempty" json:"options,omitempty"`
 	HasSecrets   bool              `yaml:"-" json:"has_secrets,omitempty"`
+	HasUsername  bool              `yaml:"-" json:"has_username,omitempty"`
+	HasURL       bool              `yaml:"-" json:"has_url,omitempty"`
 }
 
 // WidgetFieldSpec maps a JSON/Prometheus field extraction rule in generic widgets.

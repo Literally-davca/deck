@@ -832,8 +832,8 @@ func (m *Manager) ReadBoardSubtreeYAML(boardSlug string) (string, string, error)
 		MaxWidth:    target.MaxWidth,
 		RowHeightPx: target.RowHeightPx,
 		Rows:        target.Rows,
-		Items:       target.Items,
-		Groups:      target.Groups,
+		Items:       redactItemsForSubtreeYAML(target.Items),
+		Groups:      redactGroupsForSubtreeYAML(target.Groups),
 	}
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
@@ -921,6 +921,43 @@ func (m *Manager) SaveBoardSubtreeYAML(boardSlug, baseRev, rawYAML string) (*Sna
 			targetNode = findMapValue(boards, boardSlug)
 			if targetNode == nil {
 				return fmt.Errorf("board %q not found", boardSlug)
+			}
+		}
+		oldGroups := findMapValue(targetNode, "groups")
+		oldStandalone := findMapValue(targetNode, "items")
+		if mapping != nil {
+			newGroupsNode := findMapValue(mapping, "groups")
+			newItemsNode := findMapValue(mapping, "items")
+			if newGroupsNode != nil && newGroupsNode.Kind == yaml.SequenceNode {
+				if oldGroups != nil {
+					preserveGroupItemMetadata(oldGroups, newGroupsNode, nil)
+				} else if oldStandalone != nil {
+					for _, gn := range newGroupsNode.Content {
+						if gItems := findMapValue(gn, "items"); gItems != nil {
+							preserveItemSliceMetadata(oldStandalone, gItems, nil)
+						}
+					}
+				} else {
+					for _, gn := range newGroupsNode.Content {
+						if gItems := findMapValue(gn, "items"); gItems != nil {
+							stripCalendarSliceTransientKeys(gItems)
+						}
+					}
+				}
+			}
+			if newItemsNode != nil && newItemsNode.Kind == yaml.SequenceNode {
+				combinedOld := &yaml.Node{Kind: yaml.SequenceNode}
+				if oldStandalone != nil && oldStandalone.Kind == yaml.SequenceNode {
+					combinedOld.Content = append(combinedOld.Content, oldStandalone.Content...)
+				}
+				if oldGroups != nil && oldGroups.Kind == yaml.SequenceNode {
+					combinedOld.Content = append(combinedOld.Content, flattenGroupItems(oldGroups).Content...)
+				}
+				if len(combinedOld.Content) > 0 {
+					preserveItemSliceMetadata(combinedOld, newItemsNode, nil)
+				} else {
+					stripCalendarSliceTransientKeys(newItemsNode)
+				}
 			}
 		}
 		for k := range allowedSubtreeKeys {
@@ -1319,6 +1356,9 @@ func flattenGroupItems(groups *yaml.Node) *yaml.Node {
 func preserveItemNode(oldByKey map[string]*yaml.Node, it *yaml.Node, cleared map[string]map[string]bool) {
 	oldIt := oldByKey[itemASTKey(it)]
 	if oldIt == nil {
+		if newW := findMapValue(it, "widget"); newW != nil {
+			stripCalendarWidgetTransientKeys(newW)
+		}
 		return
 	}
 	copyNodeComments(it, oldIt)
@@ -1332,41 +1372,274 @@ func preserveItemNode(oldByKey map[string]*yaml.Node, it *yaml.Node, cleared map
 	}
 	if oldW := findMapValue(oldIt, "widget"); oldW != nil {
 		if newW := findMapValue(it, "widget"); newW != nil {
-			mergeUnknownMapKeys(newW, oldW, uiManagedWidgetKeys)
-			if oldOpts := findMapValue(oldW, "options"); oldOpts != nil && oldOpts.Kind == yaml.MappingNode {
-				newOpts := ensureMapValue(newW, "options")
-				mergeUnknownMapKeys(newOpts, oldOpts, nil)
+			preserveWidgetSecretsAndCalendar(oldW, newW, itemClearKey, cleared, false)
+		}
+	} else if newW := findMapValue(it, "widget"); newW != nil {
+		stripCalendarWidgetTransientKeys(newW)
+	}
+}
+
+func preserveWidgetSecretsAndCalendar(oldW, newW *yaml.Node, itemClearKey string, cleared map[string]map[string]bool, isTab bool) {
+	mergeUnknownMapKeys(newW, oldW, uiManagedWidgetKeys)
+	if oldOpts := findMapValue(oldW, "options"); oldOpts != nil && oldOpts.Kind == yaml.MappingNode {
+		newOpts := ensureMapValue(newW, "options")
+		mergeUnknownMapKeys(newOpts, oldOpts, nil)
+	}
+	for _, secretField := range []string{"api_key", "username", "password", "token", "headers"} {
+		if !isTab && cleared != nil && itemClearKey != "" && cleared[itemClearKey][secretField] {
+			continue
+		}
+		if ov := findMapValue(oldW, secretField); ov != nil && findMapValue(newW, secretField) == nil {
+			setMapValue(newW, secretField, ov)
+		}
+	}
+	if isCalendarWidgetNode(oldW) && isCalendarWidgetNode(newW) {
+		urlCleared := (!isTab && cleared != nil && itemClearKey != "" && cleared[itemClearKey]["url"]) || widgetHasClearURL(newW)
+		if !urlCleared {
+			ov := findMapValue(oldW, "url")
+			nv := findMapValue(newW, "url")
+			if ov != nil && strings.TrimSpace(ov.Value) != "" && (nv == nil || strings.TrimSpace(nv.Value) == "") {
+				setMapValue(newW, "url", ov)
 			}
-			for _, secretField := range []string{"api_key", "username", "password", "token", "headers"} {
-				if cleared != nil && itemClearKey != "" && cleared[itemClearKey][secretField] {
-					continue
-				}
-				if ov := findMapValue(oldW, secretField); ov != nil && findMapValue(newW, secretField) == nil {
-					setMapValue(newW, secretField, ov)
+		}
+		preserveCalendarFeeds(oldW, newW)
+	}
+	// Preserve nested tab widget secrets and redacted options on `type: tabs`.
+	if oldTabs := findMapValue(oldW, "tabs"); oldTabs != nil && oldTabs.Kind == yaml.SequenceNode {
+		if newTabs := findMapValue(newW, "tabs"); newTabs != nil && newTabs.Kind == yaml.SequenceNode {
+			for i, otw := range matchTabWidgets(oldTabs.Content, newTabs.Content) {
+				ntw := findMapValue(newTabs.Content[i], "widget")
+				if otw != nil && ntw != nil {
+					preserveWidgetSecretsAndCalendar(otw, ntw, "", nil, true)
+				} else if ntw != nil {
+					stripCalendarWidgetTransientKeys(ntw)
 				}
 			}
-			// Preserve nested tab widget secrets and redacted options on `type: tabs`.
-			if oldTabs := findMapValue(oldW, "tabs"); oldTabs != nil && oldTabs.Kind == yaml.SequenceNode {
-				if newTabs := findMapValue(newW, "tabs"); newTabs != nil && newTabs.Kind == yaml.SequenceNode {
-					for i, otw := range matchTabWidgets(oldTabs.Content, newTabs.Content) {
-						ntw := findMapValue(newTabs.Content[i], "widget")
-						if otw != nil && ntw != nil {
-							mergeUnknownMapKeys(ntw, otw, uiManagedWidgetKeys)
-							if oldTOpts := findMapValue(otw, "options"); oldTOpts != nil && oldTOpts.Kind == yaml.MappingNode {
-								newTOpts := ensureMapValue(ntw, "options")
-								mergeUnknownMapKeys(newTOpts, oldTOpts, nil)
-							}
-							for _, sf := range []string{"api_key", "username", "password", "token", "headers"} {
-								if ov := findMapValue(otw, sf); ov != nil && findMapValue(ntw, sf) == nil {
-									setMapValue(ntw, sf, ov)
-								}
-							}
-						}
+		}
+	}
+	stripCalendarWidgetTransientKeys(newW)
+}
+
+func isCalendarWidgetNode(w *yaml.Node) bool {
+	if w == nil || w.Kind != yaml.MappingNode {
+		return false
+	}
+	t := findMapValue(w, "type")
+	return t != nil && strings.EqualFold(strings.TrimSpace(t.Value), "calendar")
+}
+
+func isBoolTrueNode(n *yaml.Node) bool {
+	return n != nil && n.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(n.Value), "true")
+}
+
+func widgetHasClearURL(w *yaml.Node) bool {
+	if isBoolTrueNode(findMapValue(w, "clear_url")) {
+		return true
+	}
+	if opts := findMapValue(w, "options"); opts != nil && opts.Kind == yaml.MappingNode {
+		if isBoolTrueNode(findMapValue(opts, "clear_url")) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripCalendarSliceTransientKeys(items *yaml.Node) {
+	if items == nil || items.Kind != yaml.SequenceNode {
+		return
+	}
+	for _, it := range items.Content {
+		if w := findMapValue(it, "widget"); w != nil {
+			stripCalendarWidgetTransientKeys(w)
+		}
+	}
+}
+
+func stripCalendarWidgetTransientKeys(w *yaml.Node) {
+	if w == nil || w.Kind != yaml.MappingNode {
+		return
+	}
+	if isCalendarWidgetNode(w) {
+		deleteMapKey(w, "has_url")
+		deleteMapKey(w, "clear_url")
+		if opts := findMapValue(w, "options"); opts != nil && opts.Kind == yaml.MappingNode {
+			deleteMapKey(opts, "has_url")
+			deleteMapKey(opts, "clear_url")
+			if feeds := findMapValue(opts, "feeds"); feeds != nil && feeds.Kind == yaml.SequenceNode {
+				for _, f := range feeds.Content {
+					if f != nil && f.Kind == yaml.MappingNode {
+						deleteMapKey(f, "has_url")
+						deleteMapKey(f, "clear_url")
 					}
 				}
 			}
 		}
 	}
+	if tabs := findMapValue(w, "tabs"); tabs != nil && tabs.Kind == yaml.SequenceNode {
+		for _, tb := range tabs.Content {
+			if tw := findMapValue(tb, "widget"); tw != nil {
+				stripCalendarWidgetTransientKeys(tw)
+			}
+		}
+	}
+}
+
+func preserveCalendarFeeds(oldW, newW *yaml.Node) {
+	oldOpts := findMapValue(oldW, "options")
+	newOpts := findMapValue(newW, "options")
+	oldFeeds := findMapValue(oldOpts, "feeds")
+	newFeeds := findMapValue(newOpts, "feeds")
+	if newFeeds == nil || newFeeds.Kind != yaml.SequenceNode {
+		return
+	}
+	var matched []*yaml.Node
+	if oldFeeds != nil && oldFeeds.Kind == yaml.SequenceNode {
+		matched = matchCalendarFeeds(oldFeeds.Content, newFeeds.Content)
+	}
+	for i, nf := range newFeeds.Content {
+		if nf == nil || nf.Kind != yaml.MappingNode {
+			continue
+		}
+		clearURL := isBoolTrueNode(findMapValue(nf, "clear_url"))
+		if matched != nil && matched[i] != nil && !clearURL {
+			oldURL := findMapValue(matched[i], "url")
+			newURL := findMapValue(nf, "url")
+			if oldURL != nil && strings.TrimSpace(oldURL.Value) != "" && (newURL == nil || strings.TrimSpace(newURL.Value) == "") {
+				setMapValue(nf, "url", oldURL)
+			}
+		}
+		deleteMapKey(nf, "has_url")
+		deleteMapKey(nf, "clear_url")
+	}
+}
+
+func matchCalendarFeeds(oldFeeds, newFeeds []*yaml.Node) []*yaml.Node {
+	field := func(n *yaml.Node, k string) string {
+		if v := findMapValue(n, k); v != nil {
+			return strings.TrimSpace(v.Value)
+		}
+		return ""
+	}
+	oldNameCount := map[string]int{}
+	newNameCount := map[string]int{}
+	for _, of := range oldFeeds {
+		if nm := field(of, "name"); nm != "" {
+			oldNameCount[nm]++
+		}
+	}
+	for _, nf := range newFeeds {
+		if nm := field(nf, "name"); nm != "" {
+			newNameCount[nm]++
+		}
+	}
+	res := make([]*yaml.Node, len(newFeeds))
+	used := make([]bool, len(oldFeeds))
+	for i, nf := range newFeeds {
+		nid := field(nf, "id")
+		if nid == "" {
+			continue
+		}
+		for j, of := range oldFeeds {
+			if used[j] {
+				continue
+			}
+			if field(of, "id") == nid {
+				res[i] = of
+				used[j] = true
+				break
+			}
+		}
+	}
+	for i, nf := range newFeeds {
+		if res[i] != nil {
+			continue
+		}
+		nnm := field(nf, "name")
+		if nnm == "" || oldNameCount[nnm] != 1 || newNameCount[nnm] != 1 {
+			continue
+		}
+		for j, of := range oldFeeds {
+			if used[j] {
+				continue
+			}
+			if field(of, "name") == nnm {
+				res[i] = of
+				used[j] = true
+				break
+			}
+		}
+	}
+	return res
+}
+
+func redactGroupsForSubtreeYAML(in []GroupConfig) []GroupConfig {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]GroupConfig, len(in))
+	for i, g := range in {
+		gc := g
+		gc.Items = redactItemsForSubtreeYAML(g.Items)
+		out[i] = gc
+	}
+	return out
+}
+
+func redactItemsForSubtreeYAML(in []ItemConfig) []ItemConfig {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]ItemConfig, len(in))
+	for i, it := range in {
+		ic := it
+		if it.Widget != nil {
+			wc := redactWidgetForSubtreeYAML(*it.Widget)
+			ic.Widget = &wc
+		}
+		out[i] = ic
+	}
+	return out
+}
+
+func redactWidgetForSubtreeYAML(w WidgetConfig) WidgetConfig {
+	wc := w
+	if strings.EqualFold(strings.TrimSpace(wc.Type), "calendar") {
+		if wc.URL != "" && !ContainsSecretOrEnvRef(wc.URL) {
+			wc.URL = ""
+		}
+		if len(wc.Options) > 0 {
+			opts := make(map[string]any, len(wc.Options))
+			for k, v := range wc.Options {
+				opts[k] = v
+			}
+			if feeds, ok := extractCalendarFeeds(opts["feeds"]); ok && opts["feeds"] != nil {
+				redactedFeeds := make([]map[string]any, 0, len(feeds))
+				for _, f := range feeds {
+					cf := make(map[string]any, len(f))
+					for fk, fv := range f {
+						cf[fk] = fv
+					}
+					if u := strVal(cf["url"]); u != "" && !ContainsSecretOrEnvRef(u) {
+						cf["url"] = ""
+					}
+					redactedFeeds = append(redactedFeeds, cf)
+				}
+				opts["feeds"] = redactedFeeds
+			}
+			wc.Options = opts
+		}
+	}
+	if len(w.Tabs) > 0 {
+		wc.Tabs = make([]TabWidgetConfig, len(w.Tabs))
+		for ti, tb := range w.Tabs {
+			wc.Tabs[ti] = TabWidgetConfig{
+				ID:     tb.ID,
+				Label:  tb.Label,
+				Widget: redactWidgetForSubtreeYAML(tb.Widget),
+			}
+		}
+	}
+	return wc
 }
 
 // matchTabWidgets returns, for each new tab, the stored widget it came from (nil for a new tab).
@@ -1391,6 +1664,9 @@ func matchTabWidgets(oldTabs, newTabs []*yaml.Node) []*yaml.Node {
 					continue
 				}
 				sameTarget := val(ow, "url") == val(nw, "url") && val(ow, "socket") == val(nw, "socket")
+				if !sameTarget && strings.EqualFold(val(ow, "type"), "calendar") && val(nw, "url") == "" && val(ow, "url") != "" && val(ow, "socket") == val(nw, "socket") {
+					sameTarget = val(ot, "label") == val(nt, "label") && val(ot, "label") != ""
+				}
 				if ok(i, j, sameTarget, val(ot, "label") == val(nt, "label")) {
 					res[i], used[j] = ow, true
 				}
